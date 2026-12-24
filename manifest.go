@@ -36,7 +36,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go/internal"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/atype"
 	"github.com/twmb/avro/ocf"
@@ -713,17 +712,15 @@ func newManifestReader(
 	projection *ManifestEntryProjection,
 ) (*ManifestReader, error) {
 	var writerSchema *avro.Schema
-	var rd *ocf.Reader
-	var err error
-	if projection == nil {
-		rd, err = ocf.NewReader(in)
-	} else {
-		rd, err = ocf.NewReader(in, ocf.WithReaderSchemaFunc(func(reader *ocf.Reader) (*avro.Schema, error) {
+	opts := []ocf.ReaderOpt{ocf.WithCodec(newManifestDeflateCodec())}
+	if projection != nil {
+		opts = append(opts, ocf.WithReaderSchemaFunc(func(reader *ocf.Reader) (*avro.Schema, error) {
 			writerSchema = reader.Schema()
 
 			return projectedManifestEntrySchema(writerSchema, *projection)
 		}))
 	}
+	rd, err := ocf.NewReader(in, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -789,13 +786,7 @@ func newManifestReader(
 			}
 		}
 	}
-	fieldMaps := getFieldIDMap(sc)
-	// day(...) partition values are days since the Unix epoch, but a manifest
-	// may encode them either as an Avro int carrying the "date" logical type or
-	// as a legacy plain Avro int. Overlay the manifest's partition spec so
-	// day-transform fields are always exposed as iceberg.Date, regardless of the
-	// Avro encoding used to write them.
-	applyDayTransformDates(metadata["partition-spec"], fieldMaps.idToType)
+	fieldMaps := manifestReaderFieldMaps(sc, metadata["partition-spec"])
 
 	// A non-nil manifest-list first_row_id is the spec's inheritance signal and
 	// is only assigned by a v3+ manifest-list writer, so it — not the manifest
@@ -1551,18 +1542,18 @@ func convertPartitionBytes(value any) ([]byte, bool) {
 	}
 }
 
-func convertPartitionUUID(value any) (uuid.UUID, bool) {
+func convertPartitionUUID(value any) (UUID, bool) {
 	switch value := value.(type) {
-	case uuid.UUID:
+	case UUID:
 		return value, true
 	case [16]byte:
-		return uuid.UUID(value), true
+		return UUID(value), true
 	case []byte:
-		if len(value) != len(uuid.UUID{}) {
-			return uuid.UUID{}, false
+		if len(value) != len(UUID{}) {
+			return UUID{}, false
 		}
 
-		var converted uuid.UUID
+		var converted UUID
 		copy(converted[:], value)
 
 		return converted, true
@@ -1571,7 +1562,7 @@ func convertPartitionUUID(value any) (uuid.UUID, bool) {
 			return convertPartitionUUID(literal)
 		}
 
-		return uuid.UUID{}, false
+		return UUID{}, false
 	}
 }
 
@@ -1639,7 +1630,7 @@ func newPartitionFieldStat(typ PrimitiveType) (fieldStats, error) {
 	case TimestampNsType, TimestampTzNsType:
 		return makePartitionFieldStats[TimestampNano](convertPartitionTimestampNano), nil
 	case UUIDType:
-		return makePartitionFieldStats[uuid.UUID](convertPartitionUUID), nil
+		return makePartitionFieldStats[UUID](convertPartitionUUID), nil
 	case BinaryType:
 		return makePartitionFieldStats[[]byte](convertPartitionBytes), nil
 	case FixedType:
@@ -1732,7 +1723,7 @@ type partitionSummaryStats struct {
 }
 
 func newPartitionSummaryStats(spec PartitionSpec, schema *Schema) (*partitionSummaryStats, error) {
-	fields := spec.PartitionType(schema).fields
+	fields := spec.PartitionType(schema).fieldList()
 	stats := make([]fieldStats, len(fields))
 	var err error
 	for i, field := range fields {
@@ -1820,17 +1811,10 @@ func NewManifestWriter(version int, out io.Writer, spec PartitionSpec, schema *S
 		return nil, fmt.Errorf("unsupported manifest version: %d", version)
 	}
 
-	sc, err := partitionTypeToAvroSchema(spec.PartitionType(schema))
+	fileSchema, fieldMaps, err := manifestEntrySchemaFor(spec, schema, version)
 	if err != nil {
 		return nil, err
 	}
-
-	fileSchema, err := internal.NewManifestEntrySchema(sc, version)
-	if err != nil {
-		return nil, err
-	}
-
-	fieldMaps := getFieldIDMap(fileSchema)
 	partitionStats, partitionStatsErr := newPartitionSummaryStats(spec, schema)
 
 	w := &ManifestWriter{
@@ -1984,7 +1968,7 @@ func (w *ManifestWriter) meta() (map[string][]byte, error) {
 	}, nil
 }
 
-func (w *ManifestWriter) addEntry(entry *manifestEntry) error {
+func (w *ManifestWriter) addEntry(entry *manifestEntry, inheritFirstRowID bool) error {
 	if w.closed {
 		return errors.New("cannot add entry to closed manifest writer")
 	}
@@ -2014,12 +1998,26 @@ func (w *ManifestWriter) addEntry(entry *manifestEntry) error {
 
 	var partition map[int]any
 	entryToEncode := *entry
-	if dataFile, ok := entry.DataFile().(*dataFile); ok {
+	if inheritFirstRowID && w.version == 3 && entry.DataFile().ContentType() == EntryContentData {
+		// New files get their row IDs from the manifest list at commit time.
+		// A retry may allocate a different range.
+		if _, ok := entry.DataFile().(*dataFile); !ok {
+			file, err := dataFileForAppend(entry.DataFile(), w.spec, w.partFieldMaps)
+			if err != nil {
+				return err
+			}
+			entryToEncode.Data = file
+		}
+	}
+	if dataFile, ok := entryToEncode.Data.(*dataFile); ok {
 		if err := dataFile.validateForWrite(); err != nil {
 			return err
 		}
 		partition = dataFile.DataFilePartitionRef(internal.DataFileRef{})
 		encodeDataFile := cloneDataFileAvroFields(dataFile)
+		if inheritFirstRowID && w.version == 3 && dataFile.ContentType() == EntryContentData {
+			encodeDataFile.FirstRowIDField = nil
+		}
 		encodePartition, err := avroEncodePartitionData(
 			partition, w.partFieldMaps)
 		if err != nil {
@@ -2065,23 +2063,25 @@ func (w *ManifestWriter) addEntry(entry *manifestEntry) error {
 	return nil
 }
 
+// Add writes a new entry. In v3 data manifests, its first row ID is assigned
+// through inheritance when the manifest is committed.
 func (w *ManifestWriter) Add(entry ManifestEntry) error {
 	w.reusedEntry.wrap(EntryStatusADDED, &w.snapshotID, entry.(*manifestEntry).SeqNum, nil, entry.DataFile())
 
-	return w.addEntry(&w.reusedEntry)
+	return w.addEntry(&w.reusedEntry, true)
 }
 
 func (w *ManifestWriter) Delete(entry ManifestEntry) error {
 	w.reusedEntry.wrap(EntryStatusDELETED, &w.snapshotID, entry.(*manifestEntry).SeqNum, entry.FileSequenceNumber(), entry.DataFile())
 
-	return w.addEntry(&w.reusedEntry)
+	return w.addEntry(&w.reusedEntry, false)
 }
 
 func (w *ManifestWriter) Existing(entry ManifestEntry) error {
 	snapshotID := entry.SnapshotID()
 	w.reusedEntry.wrap(EntryStatusEXISTING, &snapshotID, entry.(*manifestEntry).SeqNum, entry.FileSequenceNumber(), entry.DataFile())
 
-	return w.addEntry(&w.reusedEntry)
+	return w.addEntry(&w.reusedEntry, false)
 }
 
 type ManifestListWriter struct {
@@ -2375,7 +2375,7 @@ func WriteManifest(
 	}()
 
 	for _, entry := range entries {
-		if err := w.addEntry(entry.(*manifestEntry)); err != nil {
+		if err := w.addEntry(entry.(*manifestEntry), false); err != nil {
 			return nil, err
 		}
 	}
@@ -2420,7 +2420,7 @@ func WriteManifestV3(
 	}()
 
 	for _, entry := range entries {
-		if err := w.addEntry(entry.(*manifestEntry)); err != nil {
+		if err := w.addEntry(entry.(*manifestEntry), false); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -2602,7 +2602,7 @@ func encodeDecimalBytes(dec DecimalLiteral, fixedSize int) ([]byte, error) {
 }
 
 func convertUUIDValue(v any) any {
-	if uuidVal, ok := v.(uuid.UUID); ok {
+	if uuidVal, ok := v.(UUID); ok {
 		return [16]byte(uuidVal)
 	}
 
@@ -2812,7 +2812,7 @@ func (d *dataFile) convertAvroValueToIcebergType(v any, fieldID int) any {
 			return v
 		case atype.UUID:
 			if uuidArr, ok := v.([16]byte); ok {
-				return uuid.UUID(uuidArr)
+				return UUID(uuidArr)
 			}
 
 			return v

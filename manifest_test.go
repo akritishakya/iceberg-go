@@ -37,7 +37,6 @@ import (
 	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/iomock"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -538,7 +537,7 @@ func TestPartitionFieldStatsAcceptsConvertibleValues(t *testing.T) {
 			name:  "uuid from array",
 			typ:   PrimitiveTypes.UUID,
 			value: [16]byte{1, 2, 3, 4},
-			want:  NewLiteral(uuid.UUID{1, 2, 3, 4}),
+			want:  NewLiteral(UUID{1, 2, 3, 4}),
 		},
 		{
 			name:  "decimal from decimal literal",
@@ -638,7 +637,7 @@ func TestPartitionFieldStatsRejectsSentinelLiterals(t *testing.T) {
 }
 
 func TestPartitionFieldStatsRejectsInvalidUUIDLengths(t *testing.T) {
-	for _, value := range [][]byte{make([]byte, len(uuid.UUID{})-1), make([]byte, len(uuid.UUID{})+1)} {
+	for _, value := range [][]byte{make([]byte, len(UUID{})-1), make([]byte, len(UUID{})+1)} {
 		stats, err := newPartitionFieldStat(PrimitiveTypes.UUID)
 		if err != nil {
 			t.Fatal(err)
@@ -1527,6 +1526,62 @@ func (m *ManifestTestSuite) TestV3DataManifestFirstRowIDInheritance() {
 	// Second entry gets previous + previous file's record_count.
 	m.Require().NotNil(entries[1].DataFile().FirstRowID())
 	m.EqualValues(1000+firstCount, *entries[1].DataFile().FirstRowID())
+}
+
+type wrappedManifestDataFile struct{ DataFile }
+
+func TestV3ManifestWriterInheritsOnlyAddedDataFileRowIDs(t *testing.T) {
+	spec := *UnpartitionedSpec
+	builder, err := NewDataFileBuilder(spec, EntryContentData, "data.parquet",
+		ParquetFile, nil, nil, nil, 2, 100)
+	require.NoError(t, err)
+	file := builder.FirstRowID(900).Build()
+	entry := NewManifestEntryBuilder(EntryStatusADDED, &snapshotID, file).DataSequenceNumber(1).Build()
+
+	var out bytes.Buffer
+	writer, err := NewManifestWriter(3, &out, spec, testSchema, snapshotID)
+	require.NoError(t, err)
+	require.NoError(t, writer.Add(entry))
+	require.NoError(t, writer.Existing(entry))
+	require.NoError(t, writer.Close())
+	manifest, err := writer.ToManifestFile("manifest.avro", int64(out.Len()))
+	require.NoError(t, err)
+	entries, err := ReadManifest(manifest, bytes.NewReader(out.Bytes()), false)
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	require.Nil(t, entries[0].DataFile().FirstRowID())
+	require.Equal(t, int64(900), *entries[1].DataFile().FirstRowID())
+	require.Equal(t, int64(900), *file.FirstRowID())
+}
+
+func TestV3ManifestWriterPreservesWrappedDataFileMetadata(t *testing.T) {
+	spec := NewPartitionSpecID(1, PartitionField{
+		FieldID: 1000, SourceIDs: []int{1}, Name: "x", Transform: IdentityTransform{},
+	})
+	builder, err := NewDataFileBuilder(spec, EntryContentData, "data.parquet",
+		ParquetFile, map[int]any{1000: int32(7)}, nil, nil, 2, 100)
+	require.NoError(t, err)
+	file := builder.ValueCounts(map[int]int64{1: 2}).SplitOffsets([]int64{4}).
+		SortOrderID(3).FirstRowID(900).Build()
+	entry := NewManifestEntryBuilder(EntryStatusADDED, &snapshotID, wrappedManifestDataFile{file}).Build()
+
+	var out bytes.Buffer
+	writer, err := NewManifestWriter(3, &out, spec, testSchema, snapshotID)
+	require.NoError(t, err)
+	require.NoError(t, writer.Add(entry))
+	require.NoError(t, writer.Close())
+	manifest, err := writer.ToManifestFile("manifest.avro", int64(out.Len()))
+	require.NoError(t, err)
+	entries, err := ReadManifest(manifest, bytes.NewReader(out.Bytes()), false)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	got := entries[0].DataFile()
+	require.Nil(t, got.FirstRowID())
+	require.Equal(t, file.Partition(), got.Partition())
+	require.Equal(t, file.ValueCounts(), got.ValueCounts())
+	require.Equal(t, file.SplitOffsets(), got.SplitOffsets())
+	require.Equal(t, file.SortOrderID(), got.SortOrderID())
+	require.Equal(t, int64(900), *file.FirstRowID())
 }
 
 func (m *ManifestTestSuite) TestV3DataManifestFirstRowIDInheritanceRejectsInvalidRange() {
@@ -2917,7 +2972,7 @@ func (m *ManifestTestSuite) TestManifestWriterCloseAfterAddEntryFailure() {
 			m.Require().NoError(err)
 			m.Require().NoError(writer.Add(entries[version]))
 
-			m.Require().Error(writer.addEntry(&manifestEntry{EntryStatus: ManifestEntryStatus(-1)}))
+			m.Require().Error(writer.addEntry(&manifestEntry{EntryStatus: ManifestEntryStatus(-1)}, false))
 
 			underlyingErr := errors.New("underlying close failed")
 			m.setManifestWriterCloseError(writer, underlyingErr)

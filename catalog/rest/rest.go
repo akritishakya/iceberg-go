@@ -29,6 +29,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"runtime"
 	"slices"
@@ -125,6 +126,21 @@ var (
 	errCommitForbidden    = fmt.Errorf("%w: %w", ErrForbidden, table.ErrCommitRejected)
 	errCommitNoSuchTable  = fmt.Errorf("%w: %w", catalog.ErrNoSuchTable, table.ErrCommitRejected)
 
+	// commitStatusErrors maps the status codes returned by table commit
+	// endpoints to their sentinel errors. These statuses mean the catalog did
+	// not apply the commit.
+	commitStatusErrors = map[int]error{
+		http.StatusBadRequest:          errCommitBadRequest,
+		http.StatusUnauthorized:        errCommitUnauthorized,
+		http.StatusForbidden:           errCommitForbidden,
+		http.StatusNotFound:            errCommitNoSuchTable,
+		http.StatusConflict:            ErrCommitFailed,
+		http.StatusInternalServerError: ErrCommitStateUnknown,
+		http.StatusBadGateway:          ErrCommitStateUnknown,
+		http.StatusServiceUnavailable:  ErrCommitStateUnknown,
+		http.StatusGatewayTimeout:      ErrCommitStateUnknown,
+	}
+
 	// errNotSupported is a 406 or 501. It keeps ErrRESTError, which a 406
 	// matched before it also became iceberg.ErrNotImplemented. A 501 gains
 	// ErrRESTError here, like every other 5xx.
@@ -148,8 +164,8 @@ const (
 )
 
 func init() {
-	reg := catalog.RegistrarFunc(func(ctx context.Context, name string, p iceberg.Properties) (catalog.Catalog, error) {
-		return newCatalogFromProps(ctx, name, p.Get("uri", ""), p)
+	reg := catalog.IORegistryRegistrarFunc(func(ctx context.Context, name string, p iceberg.Properties, registry *iceio.Registry) (catalog.Catalog, error) {
+		return newCatalogFromProps(ctx, name, p.Get("uri", ""), p, WithIORegistry(registry))
 	})
 
 	catalog.MustRegister(string(catalog.REST), reg)
@@ -356,18 +372,7 @@ func (s *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// Authorization header by supplying its own. Do not reorder this before the
 	// default-header loop.
 	if s.authManager != nil && toCatalog && r.Context().Value(skipOAuth) == nil {
-		var (
-			k, v string
-			err  error
-		)
-		// Prefer the context-aware path so the request deadline also bounds auth,
-		// falling back to the context-free method for managers that do not
-		// implement ContextAuthManager.
-		if cm, ok := s.authManager.(ContextAuthManager); ok {
-			k, v, err = cm.AuthHeaderWithContext(r.Context())
-		} else {
-			k, v, err = s.authManager.AuthHeader()
-		}
+		k, v, err := s.authManager.AuthHeader(r.Context())
 		if err != nil {
 			return nil, err
 		}
@@ -385,7 +390,16 @@ func (s *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 
-	return s.RoundTripper.RoundTrip(r)
+	redirect, _ := r.Context().Value(redirectResponseKey{}).(*atomic.Bool)
+	if redirect != nil {
+		redirect.Store(false)
+	}
+	resp, err := s.RoundTripper.RoundTrip(r)
+	if redirect != nil && err == nil && (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) {
+		redirect.Store(true)
+	}
+
+	return resp, err
 }
 
 // suppressHeadersKey carries the set of session-default header keys (canonical
@@ -399,7 +413,8 @@ type suppressHeadersKey struct{}
 type reqConfig struct {
 	headers           map[string]string
 	suppressHeaders   []string
-	idempotencyKey    bool
+	idempotency       *idempotencyPolicy
+	commit            bool
 	errorTypeOverride map[string]error
 	allowNoContent    bool
 	requireBody       bool
@@ -414,7 +429,7 @@ type reqConfig struct {
 type reqOption func(*reqConfig)
 
 func (r *Catalog) mutationHeaders() reqOption {
-	return func(c *reqConfig) { c.idempotencyKey = r.idempotencyKeyLifetime != nil }
+	return withIdempotency(r.idempotencyKeyLifetime, nil, nil)
 }
 
 // withHeaders sets per-request headers, merging with any already set so options
@@ -523,10 +538,12 @@ func suppressedHeadersFrom(ctx context.Context) map[string]struct{} {
 func do[T any](ctx context.Context, method string, baseURI *url.URL, path []string, cl *http.Client, override map[int]error, opts ...reqOption) (ret T, err error) {
 	cfg := newReqConfig(opts)
 
-	var (
-		req *http.Request
-		rsp *http.Response
-	)
+	var rsp *http.Response
+
+	kc, err := newKeyedCall(&cfg)
+	if err != nil {
+		return ret, err
+	}
 
 	u := baseURI.JoinPath(path...)
 	if len(cfg.queryParams) > 0 {
@@ -540,14 +557,15 @@ func do[T any](ctx context.Context, method string, baseURI *url.URL, path []stri
 	}
 	uri := u.String()
 	ctx = withSuppressedHeadersCtx(ctx, cfg.suppressHeaders)
-	if req, err = http.NewRequestWithContext(ctx, method, uri, nil); err != nil {
-		return ret, err
-	}
-	if err = setRequestHeaders(req, cfg); err != nil {
-		return ret, err
-	}
+	rsp, err = send(ctx, cl, kc, &cfg, override, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, method, uri, nil)
+		if err == nil {
+			setRequestHeaders(req, cfg.headers)
+		}
 
-	if rsp, err = cl.Do(req); err != nil {
+		return req, err
+	})
+	if err != nil {
 		return ret, err
 	}
 	defer func() {
@@ -600,10 +618,14 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 	cfg := newReqConfig(opts)
 
 	var (
-		req  *http.Request
 		rsp  *http.Response
 		data []byte
 	)
+
+	kc, err := newKeyedCall(&cfg)
+	if err != nil {
+		return ret, err
+	}
 
 	uri := baseURI.JoinPath(path...).String()
 	data, err = json.Marshal(payload)
@@ -611,17 +633,32 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 		return ret, err
 	}
 
-	ctx = withSuppressedHeadersCtx(ctx, cfg.suppressHeaders)
-	req, err = http.NewRequestWithContext(ctx, http.MethodPost, uri, bytes.NewReader(data))
-	if err != nil {
-		return ret, err
-	}
-	if err = setRequestHeaders(req, cfg); err != nil {
-		return ret, err
+	// A retry can fail to dial after an earlier attempt wrote the commit.
+	// Track writes across both transport retries and keyed resends.
+	var written atomic.Bool
+	if cfg.commit {
+		if err := ctx.Err(); err != nil {
+			return ret, err
+		}
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			WroteRequest: func(httptrace.WroteRequestInfo) { written.Store(true) },
+		})
 	}
 
-	rsp, err = cl.Do(req)
+	ctx = withSuppressedHeadersCtx(ctx, cfg.suppressHeaders)
+	rsp, err = send(ctx, cl, kc, &cfg, override, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri, bytes.NewReader(data))
+		if err == nil {
+			setRequestHeaders(req, cfg.headers)
+		}
+
+		return req, err
+	})
 	if err != nil {
+		if written.Load() && !errors.Is(err, ErrCommitStateUnknown) {
+			return ret, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
+		}
+
 		return ret, err
 	}
 	defer func() {
@@ -637,16 +674,13 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 		return ret, handleNon200(rsp, override, cfg.errorTypeOverride)
 	}
 
-	if rsp.ContentLength == 0 {
-		if cfg.requireBody {
-			return ret, fmt.Errorf("%w: empty response body on %s %s", ErrRESTError, req.Method, req.URL.Path)
-		}
-
-		return ret, err
+	if rsp.ContentLength != 0 {
+		err = decodeJSONResponse(rsp.Body, &ret)
+	} else if cfg.requireBody {
+		err = fmt.Errorf("%w: empty response body on %s %s", ErrRESTError, rsp.Request.Method, rsp.Request.URL.Path)
 	}
-
-	if err = decodeJSONResponse(rsp.Body, &ret); err != nil {
-		return ret, err
+	if cfg.commit && err != nil {
+		return ret, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
 	}
 
 	return ret, err
@@ -678,19 +712,10 @@ func rejectTrailingJSON(decoder *json.Decoder) error {
 	return nil
 }
 
-func setRequestHeaders(req *http.Request, cfg reqConfig) error {
-	for k, v := range cfg.headers {
+func setRequestHeaders(req *http.Request, headers map[string]string) {
+	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	if cfg.idempotencyKey {
-		key, err := idempotencyHeaderValue(nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set(headerIdempotencyKey, key)
-	}
-
-	return nil
 }
 
 func handleNon200(rsp *http.Response, override map[int]error, typeOverride map[string]error) error {
@@ -904,6 +929,7 @@ func toProps(o *options) iceberg.Properties {
 
 	setIf(keyOauthToken, o.oauthToken)
 	setIf(keyOauthCredential, o.credential)
+	setIf(keyScope, o.scope)
 	setIf(keyWarehouseLocation, o.warehouseLocation)
 	setIf(keyMetadataLocation, o.metadataLocation)
 	if o.enableSigv4 || o.authTypeSigV4 {
@@ -980,10 +1006,14 @@ type Catalog struct {
 	scanPlanningMismatchWarned atomic.Bool
 }
 
-func newCatalogFromProps(ctx context.Context, name string, uri string, p iceberg.Properties) (*Catalog, error) {
+func newCatalogFromProps(ctx context.Context, name string, uri string, p iceberg.Properties, opts ...Option) (*Catalog, error) {
 	var ops options
 	if err := fromProps(p, &ops); err != nil {
 		return nil, err
+	}
+
+	for _, opt := range opts {
+		opt(&ops)
 	}
 
 	r := &Catalog{name: name}
@@ -1059,6 +1089,8 @@ func setupOAuthManager(r *Catalog, cl *http.Client, opts *options) (AuthManager,
 	scope := "catalog"
 	if opts.scope != "" {
 		scope = opts.scope
+	} else if propertyScope := opts.additionalProps[keyScope]; propertyScope != "" {
+		scope = propertyScope
 	}
 	cfg.Scopes = []string{scope}
 
@@ -1890,17 +1922,7 @@ func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requi
 
 	ret, err := doPost[payload, commitTableResponse](ctx, r.baseURI, path,
 		payload{Identifier: restIdentifier, Requirements: requirements, Updates: updates}, r.cl,
-		map[int]error{
-			http.StatusBadRequest:          errCommitBadRequest,
-			http.StatusUnauthorized:        errCommitUnauthorized,
-			http.StatusForbidden:           errCommitForbidden,
-			http.StatusNotFound:            errCommitNoSuchTable,
-			http.StatusConflict:            ErrCommitFailed,
-			http.StatusInternalServerError: ErrCommitStateUnknown,
-			http.StatusBadGateway:          ErrCommitStateUnknown,
-			http.StatusServiceUnavailable:  ErrCommitStateUnknown,
-			http.StatusGatewayTimeout:      ErrCommitStateUnknown,
-		}, r.mutationHeaders())
+		commitStatusErrors, r.mutationHeaders(), withCommitState(), requireBody())
 	if err != nil {
 		return nil, "", err
 	}
@@ -1981,16 +2003,9 @@ func (r *Catalog) CommitTransaction(ctx context.Context, commits []table.TableCo
 	_, err = doPost[payload, struct{}](
 		ctx, r.baseURI, path,
 		payload{TableChanges: changes}, r.cl,
-		map[int]error{
-			http.StatusNotFound:            catalog.ErrNoSuchTable,
-			http.StatusConflict:            ErrCommitFailed,
-			http.StatusInternalServerError: ErrCommitStateUnknown,
-			http.StatusBadGateway:          ErrCommitStateUnknown,
-			http.StatusServiceUnavailable:  ErrCommitStateUnknown,
-			http.StatusGatewayTimeout:      ErrCommitStateUnknown,
-		},
+		commitStatusErrors,
 		allowNoContent(),
-		r.mutationHeaders())
+		r.mutationHeaders(), withCommitState())
 
 	return err
 }
@@ -2137,14 +2152,7 @@ func (r *Catalog) UpdateTable(ctx context.Context, ident table.Identifier, requi
 
 	ret, err := doPost[payload, commitTableResponse](ctx, r.baseURI, path,
 		payload{Identifier: restIdentifier, Requirements: requirements, Updates: updates}, r.cl,
-		map[int]error{
-			http.StatusNotFound:            catalog.ErrNoSuchTable,
-			http.StatusConflict:            ErrCommitFailed,
-			http.StatusInternalServerError: ErrCommitStateUnknown,
-			http.StatusBadGateway:          ErrCommitStateUnknown,
-			http.StatusServiceUnavailable:  ErrCommitStateUnknown,
-			http.StatusGatewayTimeout:      ErrCommitStateUnknown,
-		}, r.mutationHeaders())
+		commitStatusErrors, r.mutationHeaders(), withCommitState(), requireBody())
 	if err != nil {
 		return nil, err
 	}

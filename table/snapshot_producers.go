@@ -34,8 +34,8 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/config"
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -172,7 +172,10 @@ func (fa *fastAppendFiles) parentDependentManifests(ctx context.Context, parent 
 // resulting manifest list. Two concurrent fast-appends adding the
 // same file path is a writer-side error (paths are expected to be
 // unique, normally via UUID-stamped filenames); detecting it here
-// is out of Java parity scope.
+// is out of Java parity scope. As an iceberg-go-only addition,
+// AddDataFiles and AddDataFilesByPath, which take caller-supplied
+// paths, recheck them against the fresh parent when a commit retry
+// rebuilds the snapshot; Java's FastAppend and MergeAppend do not.
 func (fa *fastAppendFiles) validate(_ *conflictContext) error {
 	return nil
 }
@@ -874,8 +877,12 @@ type snapshotProducer struct {
 	deletedFiles            map[string]iceberg.DataFile
 	deletedDeleteFiles      map[string]iceberg.DataFile
 	deletedDVsByRef         map[string]iceberg.DataFile
+	duplicateCheckPaths     map[string]struct{}
+	checkedManifests        map[string]struct{}
 	snapshotProps           iceberg.Properties
 	written                 writtenManifests
+
+	compactionSourceRowLineage map[string]CompactionSourceRowLineage
 }
 
 // deleteFileAddition carries the data sequence number of a rewritten delete
@@ -1542,8 +1549,15 @@ func (sp *snapshotProducer) accumulateSummaryDelta(countDeleteRemoval func(icebe
 func (sp *snapshotProducer) rebaseSummary(delta, previousSummary, props iceberg.Properties) (Summary, error) {
 	maps.Copy(delta, props)
 
+	// A copy-on-write delete that writes the kept rows into new data files is an overwrite, as in Java's
+	// BaseOverwriteFiles. sp.op stays OpDelete so that validation still reads the delete isolation level.
+	op := sp.op
+	if op == OpDelete && len(sp.addedFiles) > 0 {
+		op = OpOverwrite
+	}
+
 	summary, err := updateSnapshotSummaries(Summary{
-		Operation:  sp.op,
+		Operation:  op,
 		Properties: delta,
 	}, previousSummary)
 	if err != nil {
@@ -1581,6 +1595,65 @@ func (p *removedFilePresence) counts(df iceberg.DataFile) bool {
 	return ok
 }
 
+// manifestPaths returns the paths of the manifests in snapshot s.
+func manifestPaths(ctx context.Context, fio iceio.IO, s *Snapshot) (map[string]struct{}, error) {
+	manifests, err := s.Manifests(ctx, fio)
+	if err != nil {
+		return nil, err
+	}
+	paths := make(map[string]struct{}, len(manifests))
+	for _, m := range manifests {
+		paths[m.FilePath()] = struct{}{}
+	}
+
+	return paths, nil
+}
+
+// trackReplacementPaths records the manifest paths already checked
+// while staging a replacement so a replay only scans new data manifests.
+func (sp *snapshotProducer) trackReplacementPaths(paths, checkedManifests map[string]struct{}) {
+	if len(paths) == 0 {
+		return
+	}
+	sp.duplicateCheckPaths = maps.Clone(paths)
+	sp.checkedManifests = checkedManifests
+}
+
+// checkDuplicatePaths fails if a data file live on parent has a path in
+// duplicateCheckPaths. The retry rebuild calls it so that a path another writer
+// committed after this producer planned is not added a second time. Manifests
+// in checkedManifests were read by the staging-time check, and manifest files
+// never change, so only manifests that concurrent commits added are read.
+func (sp *snapshotProducer) checkDuplicatePaths(ctx context.Context, parent *Snapshot) error {
+	if len(sp.duplicateCheckPaths) == 0 || parent == nil {
+		return nil
+	}
+
+	manifests, err := parent.Manifests(ctx, sp.io)
+	if err != nil {
+		return err
+	}
+	for _, m := range manifests {
+		if m.ManifestContent() != iceberg.ManifestContentData {
+			continue
+		}
+		if _, ok := sp.checkedManifests[m.FilePath()]; ok {
+			continue
+		}
+		for entry, err := range sp.iterManifestEntries(ctx, m, true) {
+			if err != nil {
+				return err
+			}
+			if _, ok := sp.duplicateCheckPaths[entry.DataFile().FilePath()]; ok {
+				return fmt.Errorf("%w: %w: data file %s is already present in snapshot %d",
+					ErrTransactionUnusable, ErrDuplicateDataFiles, entry.DataFile().FilePath(), parent.SnapshotID)
+			}
+		}
+	}
+
+	return nil
+}
+
 // checkRemovedFiles scans parent once and (1) fails terminally if any data file
 // this producer intends to rewrite is no longer live — a concurrent writer
 // already removed it, so proceeding would leave our replacement beside the
@@ -1595,9 +1668,11 @@ func (sp *snapshotProducer) checkRemovedFiles(ctx context.Context, parent *Snaps
 		dvRefs:      map[string]struct{}{},
 	}
 
-	// Producers that remove nothing (fast/merge append) skip the parent scan
+	// Producers that remove nothing (fast/merge append) skip this scan
 	// entirely — otherwise every retry re-reads the full manifest list only to
-	// find there is nothing to check.
+	// find there is nothing to check. AddDataFiles and AddDataFilesByPath
+	// still read the manifests concurrent commits added; see
+	// checkDuplicatePaths.
 	if len(sp.deletedFiles) == 0 && len(sp.deletedDeleteFiles) == 0 && len(sp.deletedDVsByRef) == 0 {
 		return present, nil
 	}
@@ -1622,6 +1697,11 @@ func (sp *snapshotProducer) checkRemovedFiles(ctx context.Context, parent *Snaps
 			}
 			df := entry.DataFile()
 			if m.ManifestContent() == iceberg.ManifestContentData {
+				if lineage, ok := sp.compactionSourceRowLineage[df.FilePath()]; ok {
+					if err := lineage.validate(entry); err != nil {
+						return nil, fmt.Errorf("%w: %w: %w", ErrTransactionUnusable, ErrCommitFailed, err)
+					}
+				}
 				delete(missingData, df.FilePath())
 
 				continue
@@ -1743,6 +1823,15 @@ func writeManifestListFile(
 // before anything is written (RewriteManifests detecting a no-op) can build the
 // manifests themselves and only then decide to write the manifest list.
 func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, addedContent []iceberg.ManifestFile) (_ []Update, _ []Requirement, err error) {
+	var replacesRowsWithoutLineage bool
+	if sp.op == OpReplace && len(sp.deletedFiles) > 0 && len(sp.addedFiles) > 0 {
+		parent, err := sp.parentSnapshot()
+		if err != nil {
+			return nil, nil, err
+		}
+		replacesRowsWithoutLineage = parent != nil && parent.FirstRowID == nil
+	}
+
 	nextSequence := sp.txn.meta.nextSequenceNumber()
 	summary, err := sp.summary(sp.snapshotProps)
 	if err != nil {
@@ -1847,8 +1936,15 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 		// parent would duplicate rows, so abort terminally. The scan also
 		// reports which removed delete files / DVs survive on the fresh parent
 		// so the summary below does not double-subtract a peer's prior removal.
+		if replacesRowsWithoutLineage && freshParent != nil && freshParent.FirstRowID != nil {
+			return nil, fmt.Errorf("%w: %w: the rewrite's source rows were assigned v3 row IDs after planning; replan from the target branch",
+				ErrTransactionUnusable, ErrCommitFailed)
+		}
 		present, err := sp.checkRemovedFiles(rebuildCtx, freshParent)
 		if err != nil {
+			return nil, err
+		}
+		if err := sp.checkDuplicatePaths(rebuildCtx, freshParent); err != nil {
 			return nil, err
 		}
 
