@@ -2604,6 +2604,7 @@ func (t *TableWritingTestSuite) TestMergeManifests() {
 		iceberg.Properties{
 			table.ParquetCompressionKey:    "snappy",
 			table.ManifestMinMergeCountKey: "1",
+			table.ManifestMergeEnabledKey:  "false",
 			table.PropertyFormatVersion:    strconv.Itoa(t.formatVersion),
 		}, tableSchema())
 
