@@ -141,7 +141,7 @@ const (
 	ParquetBatchSizeDefault = internal.ParquetBatchSizeDefault
 
 	ManifestMergeEnabledKey     = "commit.manifest-merge.enabled"
-	ManifestMergeEnabledDefault = false
+	ManifestMergeEnabledDefault = true
 
 	ManifestTargetSizeBytesKey     = "commit.manifest.target-size-bytes"
 	ManifestTargetSizeBytesDefault = 8 * 1024 * 1024 // 8 MB

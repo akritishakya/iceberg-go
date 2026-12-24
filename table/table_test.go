@@ -1228,7 +1228,10 @@ func (t *TableWritingTestSuite) TestAddDataFilesMultipleSpecs() {
 	// Partition summaries are off by default, so opt in for the summary
 	// assertions below.
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.SetProperties(iceberg.Properties{table.WritePartitionSummaryLimitKey: "10"}))
+	t.Require().NoError(tx.SetProperties(iceberg.Properties{
+		table.WritePartitionSummaryLimitKey: "10",
+		table.ManifestMergeEnabledKey:       "false",
+	}))
 	t.Require().NoError(tx.UpdateSpec(false).AddField("bar", iceberg.IdentityTransform{}, "").Commit())
 	tbl, err := tx.Commit(t.ctx)
 	t.Require().NoError(err)
@@ -2604,6 +2607,7 @@ func (t *TableWritingTestSuite) TestMergeManifests() {
 		iceberg.Properties{
 			table.ParquetCompressionKey:    "snappy",
 			table.ManifestMinMergeCountKey: "1",
+			table.ManifestMergeEnabledKey:  "false",
 			table.PropertyFormatVersion:    strconv.Itoa(t.formatVersion),
 		}, tableSchema())
 

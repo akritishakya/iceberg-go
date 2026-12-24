@@ -205,6 +205,10 @@ type overwriteFiles struct {
 	// reject a concurrent append into the same partition, which is
 	// semantically compatible with a rewrite.
 	skipDefaultValidator bool
+	targetSizeBytes      int64
+	minCountToMerge      int
+	mergeEnabled         bool
+	mergeConcurrency     int
 }
 
 type overwriteManifestScan struct {
@@ -220,7 +224,18 @@ type overwriteParentManifests struct {
 
 func newOverwriteFilesProducer(op Operation, txn *Transaction, fs iceio.WriteFileIO, commitUUID *uuid.UUID, snapshotProps iceberg.Properties) *snapshotProducer {
 	prod := createSnapshotProducer(op, txn, fs, commitUUID, snapshotProps)
-	prod.producerImpl = &overwriteFiles{base: prod, caseSensitive: true}
+	prod.producerImpl = &overwriteFiles{
+		base:          prod,
+		caseSensitive: true,
+
+		// Manifest merge settings, applied to both data and delete manifests.
+		// Read from table properties, as in mergeAppendFiles.
+		targetSizeBytes: int64(txn.meta.props.GetInt(ManifestTargetSizeBytesKey, ManifestTargetSizeBytesDefault)),
+		minCountToMerge: txn.meta.props.GetInt(ManifestMinMergeCountKey, ManifestMinMergeCountDefault),
+		mergeEnabled:    txn.meta.props.GetBool(ManifestMergeEnabledKey, ManifestMergeEnabledDefault),
+		mergeConcurrency: manifestMergeConcurrencyLimit(
+			txn.meta.props.GetInt(ManifestMergeMaxConcurrencyKey, ManifestMergeMaxConcurrencyDefault)),
+	}
 
 	return prod
 }
@@ -257,8 +272,11 @@ func (sp *snapshotProducer) setSkipDefaultValidator(skip bool) {
 }
 
 func (of *overwriteFiles) processManifests(ctx context.Context, manifests []iceberg.ManifestFile) ([]iceberg.ManifestFile, error) {
-	// no post processing
-	return manifests, nil
+	// Merge small data and delete manifests, using producer's settings.
+	// Rewritten and tombstone manifests from this commit can be merged too.
+	// removeConsumedManifests deletes the ones that are merged away.
+	return of.base.mergeDataAndDeleteManifests(ctx, manifests,
+		of.targetSizeBytes, of.minCountToMerge, of.mergeEnabled, of.mergeConcurrency)
 }
 
 func (of *overwriteFiles) parentDependentManifests(
@@ -543,6 +561,7 @@ type manifestMergeManager struct {
 	mergeConcurrency int
 	clusterBy        func(iceberg.DataFile) any
 	snap             *snapshotProducer
+	content          iceberg.ManifestContent
 }
 
 func (m *manifestMergeManager) operationContext() context.Context {
@@ -600,7 +619,7 @@ func (m *manifestMergeManager) createManifest(specID int, bin []iceberg.Manifest
 		}
 
 		var writerErr error
-		wr, path, counter, fileCloser, writerErr = m.snap.newManifestWriter(m.operationContext(), spec)
+		wr, path, counter, fileCloser, writerErr = m.snap.newManifestWriter(m.operationContext(), spec, iceberg.WithManifestWriterContent(m.content))
 
 		return writerErr
 	}
@@ -777,30 +796,67 @@ func newMergeAppendFilesProducer(op Operation, txn *Transaction, fs iceio.WriteF
 }
 
 func (m *mergeAppendFiles) processManifests(ctx context.Context, manifests []iceberg.ManifestFile) ([]iceberg.ManifestFile, error) {
+	return m.base.mergeDataAndDeleteManifests(ctx, manifests,
+		m.targetSizeBytes, m.minCountToMerge, m.mergeEnabled, m.mergeConcurrency)
+}
+
+// mergeDataAndDeleteManifests merges small manifests into bigger ones.
+// Data and delete manifests are merged separately, so they never mix.
+// If merging is turned off, the manifests are returned unchanged.
+func (sp *snapshotProducer) mergeDataAndDeleteManifests(
+	ctx context.Context,
+	manifests []iceberg.ManifestFile,
+	targetSizeBytes int64,
+	minCountToMerge int,
+	mergeEnabled bool,
+	mergeConcurrency int,
+) ([]iceberg.ManifestFile, error) {
+	// Split the list into data manifests and delete manifests.
 	unmergedDataManifests, unmergedDeleteManifests := []iceberg.ManifestFile{}, []iceberg.ManifestFile{}
-	for _, m := range manifests {
-		if m.ManifestContent() == iceberg.ManifestContentData {
-			unmergedDataManifests = append(unmergedDataManifests, m)
-		} else if m.ManifestContent() == iceberg.ManifestContentDeletes {
-			unmergedDeleteManifests = append(unmergedDeleteManifests, m)
+	for _, mf := range manifests {
+		if mf.ManifestContent() == iceberg.ManifestContentData {
+			unmergedDataManifests = append(unmergedDataManifests, mf)
+		} else if mf.ManifestContent() == iceberg.ManifestContentDeletes {
+			unmergedDeleteManifests = append(unmergedDeleteManifests, mf)
 		}
 	}
 
+	// Merger for data manifests: write data manifests
 	dataManifestMergeMgr := manifestMergeManager{
 		ctx:              ctx,
-		targetSizeBytes:  m.targetSizeBytes,
-		minCountToMerge:  m.minCountToMerge,
-		mergeEnabled:     m.mergeEnabled,
-		mergeConcurrency: m.mergeConcurrency,
-		snap:             m.base,
+		targetSizeBytes:  targetSizeBytes,
+		minCountToMerge:  minCountToMerge,
+		mergeEnabled:     mergeEnabled,
+		mergeConcurrency: mergeConcurrency,
+		snap:             sp,
+		content:          iceberg.ManifestContentData,
 	}
 
-	result, err := dataManifestMergeMgr.mergeManifests(unmergedDataManifests)
+	// Merger for delete manifests: write delete manifests
+	deleteManifestMergeMgr := manifestMergeManager{
+		ctx:              ctx,
+		targetSizeBytes:  targetSizeBytes,
+		minCountToMerge:  minCountToMerge,
+		mergeEnabled:     mergeEnabled,
+		mergeConcurrency: mergeConcurrency,
+		snap:             sp,
+		content:          iceberg.ManifestContentDeletes,
+	}
+
+	mergeData, err := dataManifestMergeMgr.mergeManifests(unmergedDataManifests)
 	if err != nil {
 		return nil, err
 	}
 
-	return append(result, unmergedDeleteManifests...), nil
+	mergeDelete, err := deleteManifestMergeMgr.mergeManifests(unmergedDeleteManifests)
+	if err != nil {
+		// Delete the manifests the data merge wrote; the commit is failing.
+		dataManifestMergeMgr.removeOrphans(unmergedDataManifests, mergeData)
+
+		return nil, err
+	}
+
+	return append(mergeData, mergeDelete...), nil
 }
 
 func (m *mergeAppendFiles) needsValidation() bool { return false }
@@ -1040,8 +1096,13 @@ func (sp *snapshotProducer) buildManifests(ctx context.Context, parent *Snapshot
 
 	all, err = sp.processManifests(ctx, slices.Concat(addedContent, dependent))
 	if err != nil {
+		// The commit is failing: delete every temporary manifest this commit wrote.
+		sp.removeConsumedManifests(ctx, dependent, nil)
+
 		return nil, nil, err
 	}
+	// Delete temporary manifests the merge absorbed.
+	sp.removeConsumedManifests(ctx, dependent, all)
 
 	return all, addedContent, nil
 }
@@ -1141,7 +1202,39 @@ func (sp *snapshotProducer) assembleManifests(ctx context.Context, parent *Snaps
 		return nil, err
 	}
 
-	return sp.processManifests(ctx, slices.Concat(addedContent, dependent))
+	all, err := sp.processManifests(ctx, slices.Concat(addedContent, dependent))
+	if err != nil {
+		// The retry is failing: delete every temporary manifest this commit wrote.
+		sp.removeConsumedManifests(ctx, dependent, nil)
+
+		return nil, err
+	}
+	// Delete temporary manifests the merge absorbed.
+	sp.removeConsumedManifests(ctx, dependent, all)
+
+	return all, nil
+}
+
+// removeConsumedManifests deletes manifests that this commit wrote but the
+// new snapshot no longer uses, for example a rewritten or tombstone manifest
+// that merge combined into a bigger one. Nothing else deletes these files.
+func (sp *snapshotProducer) removeConsumedManifests(ctx context.Context, dependent, kept []iceberg.ManifestFile) {
+	keptPaths := make(map[string]struct{}, len(kept))
+	for _, m := range kept {
+		keptPaths[m.FilePath()] = struct{}{}
+	}
+
+	for _, m := range dependent {
+		if m.SnapshotID() != sp.snapshotID {
+			continue
+		}
+		if _, ok := keptPaths[m.FilePath()]; ok {
+			continue
+		}
+		if err := sp.io.Remove(context.WithoutCancel(ctx), m.FilePath()); err != nil {
+			log.Printf("Warning: failed to delete merged-away manifest %s: %v", m.FilePath(), err)
+		}
+	}
 }
 
 // parentDependentManifests builds the manifests whose contents depend on the

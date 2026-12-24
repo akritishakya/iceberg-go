@@ -931,3 +931,131 @@ func TestV3MergeOnReadUpgradePreservesPartitionedPositionDeletes(t *testing.T) {
 			"the data file must still use the historical spec after evolution")
 	}
 }
+
+// TestManifestMergeDoesNotChangeQueryResults checks that merging delete
+// manifests does not change which rows a query returns, for v2 position
+// deletes and v3 deletion vectors.
+func TestManifestMergeDoesNotChangeQueryResults(t *testing.T) {
+	for _, version := range []int{2, 3} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			ctx := context.Background()
+
+			// countDeleteManifests returns how many delete manifests the
+			// table's latest snapshot has.
+			countDeleteManifests := func(tbl *table.Table) int {
+				fs, err := tbl.FS(ctx)
+				require.NoError(t, err)
+				manifests, err := tbl.CurrentSnapshot().Manifests(ctx, fs)
+				require.NoError(t, err)
+				count := 0
+				for _, m := range manifests {
+					if m.ManifestContent() == iceberg.ManifestContentDeletes {
+						count++
+					}
+				}
+
+				return count
+			}
+
+			// Table 1: merging off
+			tblOff := newChangelogMORTable(t, version)
+			txn := tblOff.NewTransaction()
+			require.NoError(t, txn.SetProperties(iceberg.Properties{
+				table.ManifestMergeEnabledKey:  "false",
+				table.ManifestMinMergeCountKey: "2",
+			}))
+			tblOff, err := txn.Commit(ctx)
+			require.NoError(t, err)
+
+			// Table 2: merging on, merge when 2 manifests exist.
+			tblOn := newChangelogMORTable(t, version)
+			txn = tblOn.NewTransaction()
+			require.NoError(t, txn.SetProperties(iceberg.Properties{
+				table.ManifestMergeEnabledKey:  "true",
+				table.ManifestMinMergeCountKey: "2",
+			}))
+			tblOn, err = txn.Commit(ctx)
+			require.NoError(t, err)
+
+			// snap1: add rows 1 "a", 2 "b", 3 "c".
+			tblOff = appendChangelogRows(t, ctx, tblOff)
+			tblOn = appendChangelogRows(t, ctx, tblOn)
+
+			// snap2: delete row id=2 (delete file X1).
+			tblOff = deleteChangelogID(t, ctx, tblOff, 2)
+			tblOn = deleteChangelogID(t, ctx, tblOn, 2)
+
+			// snap3: delete row id=3 (delete file X2).
+			tblOff = deleteChangelogID(t, ctx, tblOff, 3)
+			tblOn = deleteChangelogID(t, ctx, tblOn, 3)
+
+			require.Equal(t, 2, countDeleteManifests(tblOff))
+			require.Equal(t, 1, countDeleteManifests(tblOn))
+
+			require.Equal(t, []int64{1}, idsInTable(t, tblOff))
+			require.Equal(t, []int64{1}, idsInTable(t, tblOn))
+		})
+	}
+}
+
+// TestManifestMergeAfterUpgradeToV3 checks that after a v2 table is upgraded
+// to v3, an old v2 position delete and a new v3 deletion vector are merged
+// into one delete manifest, and the query still returns the right rows.
+func TestManifestMergeAfterUpgradeToV3(t *testing.T) {
+	ctx := context.Background()
+
+	// countDeleteManifests returns how many delete manifests the
+	// table's latest snapshot has.
+	countDeleteManifests := func(tbl *table.Table) int {
+		fs, err := tbl.FS(ctx)
+		require.NoError(t, err)
+		manifests, err := tbl.CurrentSnapshot().Manifests(ctx, fs)
+		require.NoError(t, err)
+		count := 0
+		for _, m := range manifests {
+			if m.ManifestContent() == iceberg.ManifestContentDeletes {
+				count++
+			}
+		}
+
+		return count
+	}
+
+	// A v2 table with merging on; merge when 2 manifests exist.
+	tbl := newChangelogMORTable(t, 2)
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.SetProperties(iceberg.Properties{
+		table.ManifestMergeEnabledKey:  "true",
+		table.ManifestMinMergeCountKey: "2",
+	}))
+	tbl, err := txn.Commit(ctx)
+	require.NoError(t, err)
+
+	// snap1: add rows 1 "a", 2 "b", 3 "c".
+	tbl = appendChangelogRows(t, ctx, tbl)
+	require.Equal(t, []int64{1, 2, 3}, idsInTable(t, tbl))
+
+	// snap2: delete row id=2. The table is v2, so this writes a position
+	// delete file P (delete manifest M1).
+	tbl = deleteChangelogID(t, ctx, tbl, 2)
+	require.Equal(t, []int64{1, 3}, idsInTable(t, tbl))
+	require.Equal(t, 1, countDeleteManifests(tbl))
+
+	txn = tbl.NewTransaction()
+	require.NoError(t, txn.UpgradeFormatVersion(3))
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	tbl = deleteChangelogID(t, ctx, tbl, 3)
+
+	require.Equal(t, 1, countDeleteManifests(tbl))
+	require.Equal(t, []int64{1}, idsInTable(t, tbl))
+
+	// Plan the query: one task for the one data file.
+	tasks, err := tbl.Scan().PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+
+	require.Empty(t, tasks[0].DeleteFiles)
+	require.Len(t, tasks[0].DeletionVectorFiles, 1)
+}

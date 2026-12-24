@@ -24,6 +24,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -775,6 +776,466 @@ func TestMergeAppendCommitSkipsHistoricalDeleteOnlyBin(t *testing.T) {
 	require.Len(t, outputEntries, 1)
 	require.Equal(t, iceberg.EntryStatusADDED, outputEntries[0].Status())
 	require.Equal(t, newFile.FilePath(), outputEntries[0].DataFile().FilePath())
+}
+
+// TestMergeAppendMergesDeleteManifests checks that merge append combines small
+// delete manifests once there are enough of them, and that the result is still
+// a delete manifest that keeps every delete file.
+func TestMergeAppendMergesDeleteManifests(t *testing.T) {
+	spec := iceberg.NewPartitionSpec()
+	txn, wfs := createTestTransactionWithMemIO(t, spec)
+
+	txn.meta.props[ManifestMergeEnabledKey] = "true"
+	txn.meta.props[ManifestMinMergeCountKey] = "3"
+
+	// commitDeleteFile is a helper function inside this test: it commits one delete file
+	// with merge append and returns that file plus the manifests of the new snapshot.
+	commitDeleteFile := func(name string) (iceberg.DataFile, []iceberg.ManifestFile) {
+		df := newTestPosDeleteFileForSpec(t, spec,
+			"mem://default/table-location/delete/"+name+".parquet", nil,
+			"mem://default/table-location/data/"+name+".parquet")
+
+		sp := newMergeAppendFilesProducer(OpDelete, txn, wfs, nil, nil)
+		sp.appendDeleteFile(df)
+		updates, reqs, err := sp.commit(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, txn.apply(updates, reqs))
+
+		meta, err := txn.meta.Build()
+		require.NoError(t, err)
+		manifests, err := meta.CurrentSnapshot().Manifests(t.Context(), wfs)
+		require.NoError(t, err)
+
+		for _, m := range manifests {
+			require.Equal(t, iceberg.ManifestContentDeletes, m.ManifestContent(),
+				"only delete files were committed, so manifests must be delete manifests")
+		}
+
+		return df, manifests
+	}
+
+	deleteA, manifests := commitDeleteFile("a")
+	require.Len(t, manifests, 1)
+	deleteB, manifests := commitDeleteFile("b")
+	require.Len(t, manifests, 2, "2 manifests is below the minimum of 3, so they must not merge into 1")
+	deleteC, manifests := commitDeleteFile("c")
+	require.Len(t, manifests, 1, "3 manifests reach the minimum of 3, so they must merge into 1")
+
+	statusByPath := map[string]iceberg.ManifestEntryStatus{}
+	// Read every entry inside the merged manifest.
+	for entry, err := range manifests[0].Entries(t.Context(), wfs, false) {
+		require.NoError(t, err)
+		statusByPath[entry.DataFile().FilePath()] = entry.Status()
+	}
+
+	require.Equal(t, map[string]iceberg.ManifestEntryStatus{
+		deleteA.FilePath(): iceberg.EntryStatusEXISTING,
+		deleteB.FilePath(): iceberg.EntryStatusEXISTING,
+		deleteC.FilePath(): iceberg.EntryStatusADDED,
+	}, statusByPath)
+}
+
+// TestMergeAppendKeepsDataAndDeleteManifestsApart checks that data and delete
+// manifests are merged separately and never end up in the same manifest.
+func TestMergeAppendKeepsDataAndDeleteManifestsApart(t *testing.T) {
+	spec := iceberg.NewPartitionSpec()
+	txn, wfs := createTestTransactionWithMemIO(t, spec)
+
+	txn.meta.props[ManifestMergeEnabledKey] = "true"
+	txn.meta.props[ManifestMinMergeCountKey] = "3"
+
+	// commitDataAndDelete commit 1 data file and 1 delete
+	// file (for this case), then returns the new data and delete manifests.
+	commitDataAndDelete := func(name string) (dataManifests, deleteManifests []iceberg.ManifestFile) {
+		dataFile := newTestDataFile(t, spec, "mem://default/table-location/data/"+name+".parquet", nil)
+		deleteFile := newTestPosDeleteFileForSpec(t, spec,
+			"mem://default/table-location/delete/"+name+".parquet", nil, dataFile.FilePath())
+
+		sp := newMergeAppendFilesProducer(OpOverwrite, txn, wfs, nil, nil)
+		sp.appendDataFile(dataFile)
+		sp.appendDeleteFile(deleteFile)
+		updates, reqs, err := sp.commit(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, txn.apply(updates, reqs))
+
+		meta, err := txn.meta.Build()
+		require.NoError(t, err)
+		manifests, err := meta.CurrentSnapshot().Manifests(t.Context(), wfs)
+		require.NoError(t, err)
+
+		for _, m := range manifests {
+			// Is this a delete manifest (true) or a data manifest (false)?
+			isDeleteManifest := m.ManifestContent() == iceberg.ManifestContentDeletes
+			for entry, err := range m.Entries(t.Context(), wfs, false) {
+				require.NoError(t, err)
+				// Is this entry a delete file (true) or a data file (false)
+				isDeleteFile := entry.DataFile().ContentType() != iceberg.EntryContentData
+				require.Equal(t, isDeleteManifest, isDeleteFile,
+					"manifest %s mixes data and delete files", m.FilePath())
+			}
+			if isDeleteManifest {
+				deleteManifests = append(deleteManifests, m)
+			} else {
+				dataManifests = append(dataManifests, m)
+			}
+		}
+
+		return dataManifests, deleteManifests
+	}
+
+	dataManifests, deleteManifests := commitDataAndDelete("1")
+	require.Len(t, dataManifests, 1)
+	require.Len(t, deleteManifests, 1)
+
+	dataManifests, deleteManifests = commitDataAndDelete("2")
+	require.Len(t, dataManifests, 2, "2 data manifests is below the minimum of 3, so they must not merge")
+	require.Len(t, deleteManifests, 2, "2 delete manifests is below the minimum of 3, so they must not merge")
+
+	dataManifests, deleteManifests = commitDataAndDelete("3")
+	require.Len(t, dataManifests, 1, "3 data manifests reach the minimum, so they must merge into 1")
+	require.Len(t, deleteManifests, 1, "3 delete manifests reach the minimum, so they must merge into 1")
+
+	countEntries := func(m iceberg.ManifestFile) int {
+		n := 0
+		for _, err := range m.Entries(t.Context(), wfs, false) {
+			require.NoError(t, err)
+			n++
+		}
+
+		return n
+	}
+	require.Equal(t, 3, countEntries(dataManifests[0]))
+	require.Equal(t, 3, countEntries(deleteManifests[0]))
+}
+
+// TestOverwriteMergesDeleteManifestsAndRecordsRemovals checks that an overwrite
+// merges delete manifests, keeps its removals, drops older removals, and
+// deletes the temporary manifests it merged away.
+func TestOverwriteMergesDeleteManifestsAndRecordsRemovals(t *testing.T) {
+	spec := iceberg.NewPartitionSpec()
+	// In-memory file system; wfs.files lets us check which files were deleted.
+	wfs := newMemIO(math.MaxInt, nil)
+	txn := createTestTransaction(t, wfs, spec)
+
+	txn.meta.props[ManifestMergeEnabledKey] = "true"
+	txn.meta.props[ManifestMinMergeCountKey] = "2"
+
+	newDelete := func(name string) iceberg.DataFile {
+		return newTestPosDeleteFileForSpec(t, spec,
+			"mem://default/table-location/delete/"+name+".parquet", nil,
+			"mem://default/table-location/data/"+name+".parquet")
+	}
+
+	commit := func(sp *snapshotProducer) (int64, []iceberg.ManifestFile) {
+		// write manifests and build the snapshot
+		updates, reqs, err := sp.commit(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, txn.apply(updates, reqs))
+
+		meta, err := txn.meta.Build()
+		require.NoError(t, err)
+		manifests, err := meta.CurrentSnapshot().Manifests(t.Context(), wfs)
+		require.NoError(t, err)
+
+		return meta.CurrentSnapshot().SnapshotID, manifests
+	}
+
+	readEntries := func(m iceberg.ManifestFile) map[string]iceberg.ManifestEntry {
+		entries := map[string]iceberg.ManifestEntry{}
+		for entry, err := range m.Entries(t.Context(), wfs, false) {
+			require.NoError(t, err)
+			entries[entry.DataFile().FilePath()] = entry
+		}
+
+		return entries
+	}
+
+	deleteA, deleteB, deleteC := newDelete("a"), newDelete("b"), newDelete("c")
+
+	// snap1: fast append add A. Result: [M1]
+	sp1 := newFastAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp1.appendDeleteFile(deleteA)
+	snap1, manifest := commit(sp1)
+	require.Len(t, manifest, 1)
+
+	// snap2: fast append adds B: Result: [M1][M2]
+	sp2 := newFastAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp2.appendDeleteFile(deleteB)
+	_, manifests := commit(sp2)
+	require.Len(t, manifests, 2)
+	snap2Manifests := manifests
+	filesBeforeSnap3 := len(wfs.files)
+
+	// snap3: overwrite removes B. Tombstone for B + M1 merge into BIG3.
+	sp3 := newOverwriteFilesProducer(OpOverwrite, txn, wfs, nil, nil)
+	sp3.removeDeleteFile(deleteB)
+	snap3, manifests := commit(sp3)
+	require.Len(t, manifests, 1)
+	big3 := readEntries(manifests[0])
+	require.Len(t, big3, 2)
+	// only 2 new files: BIG3 and snap3's manifest list.
+	require.Equal(t, filesBeforeSnap3+2, len(wfs.files))
+	// Old manifests M1 and M2 are still there in storage.
+	for _, m := range snap2Manifests {
+		require.Contains(t, wfs.files, m.FilePath())
+	}
+	// A is live and keeps snap1 as the snapshot that added it.
+	require.Equal(t, iceberg.EntryStatusEXISTING, big3[deleteA.FilePath()].Status())
+	require.Equal(t, snap1, big3[deleteA.FilePath()].SnapshotID())
+	// B is recorded as removed by snap3
+	require.Equal(t, iceberg.EntryStatusDELETED, big3[deleteB.FilePath()].Status())
+	require.Equal(t, snap3, big3[deleteB.FilePath()].SnapshotID())
+
+	// snap4: overwrite removes A and adds C.
+	sp4 := newOverwriteFilesProducer(OpOverwrite, txn, wfs, nil, nil)
+	sp4.removeDeleteFile(deleteA)
+	sp4.appendDeleteFile(deleteC)
+	snap4, manifests := commit(sp4)
+	// one merged manifest
+	require.Len(t, manifests, 1)
+	big4 := readEntries(manifests[0])
+	require.Len(t, big4, 2)
+	// A is recorded as removed by snap4
+	require.Equal(t, iceberg.EntryStatusDELETED, big4[deleteA.FilePath()].Status())
+	require.Equal(t, snap4, big4[deleteA.FilePath()].SnapshotID())
+	// C is added by snap4
+	require.Equal(t, iceberg.EntryStatusADDED, big4[deleteC.FilePath()].Status())
+	require.Equal(t, snap4, big4[deleteC.FilePath()].SnapshotID())
+	// The removal record for B belongs to snap3 and is not carried forward
+	require.NotContains(t, big4, deleteB.FilePath())
+}
+
+// TestMergeAppendDataOnlyCommitMergesDeleteManifests checks that a commit
+// adding only data files still merges the existing delete manifests,
+// keeping their snapshot IDs and sequence numbers.
+func TestMergeAppendDataOnlyCommitMergesDeleteManifests(t *testing.T) {
+	spec := iceberg.NewPartitionSpec()
+	txn, wfs := createTestTransactionWithMemIO(t, spec)
+
+	txn.meta.props[ManifestMergeEnabledKey] = "true"
+	txn.meta.props[ManifestMinMergeCountKey] = "2"
+
+	deleteA := newTestPosDeleteFileForSpec(t, spec,
+		"mem://default/table-location/delete/a.parquet", nil, "mem://default/table-location/data/a.parquet")
+
+	deleteB := newTestPosDeleteFileForSpec(t, spec,
+		"mem://default/table-location/delete/b.parquet", nil, "mem://default/table-location/data/b.parquet")
+
+	dataX := newTestDataFile(t, spec, "mem://default/table-location/data/x.parquet", nil)
+
+	commit := func(sp *snapshotProducer) (*Snapshot, []iceberg.ManifestFile) {
+		updates, reqs, err := sp.commit(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, txn.apply(updates, reqs))
+		meta, err := txn.meta.Build()
+		require.NoError(t, err)
+		manifests, err := meta.CurrentSnapshot().Manifests(t.Context(), wfs)
+		require.NoError(t, err)
+
+		return meta.CurrentSnapshot(), manifests
+	}
+
+	sp1 := newFastAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp1.appendDeleteFile(deleteA)
+	snap1, _ := commit(sp1)
+
+	sp2 := newFastAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp2.appendDeleteFile(deleteB)
+	snap2, manifests := commit(sp2)
+	require.Len(t, manifests, 2)
+
+	sp3 := newMergeAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp3.appendDataFile(dataX)
+	_, manifests = commit(sp3)
+
+	var deleteManifests []iceberg.ManifestFile
+	for _, m := range manifests {
+		if m.ManifestContent() == iceberg.ManifestContentDeletes {
+			deleteManifests = append(deleteManifests, m)
+		}
+	}
+	require.Len(t, deleteManifests, 1)
+
+	entries := map[string]iceberg.ManifestEntry{}
+	for entry, err := range deleteManifests[0].Entries(t.Context(), wfs, false) {
+		require.NoError(t, err)
+		entries[entry.DataFile().FilePath()] = entry
+	}
+	require.Len(t, entries, 2)
+
+	entryA := entries[deleteA.FilePath()]
+	require.Equal(t, iceberg.EntryStatusEXISTING, entryA.Status())
+	require.Equal(t, snap1.SnapshotID, entryA.SnapshotID())
+	require.Equal(t, snap1.SequenceNumber, entryA.DataSequenceNumber())
+
+	entryB := entries[deleteB.FilePath()]
+	require.Equal(t, iceberg.EntryStatusEXISTING, entryB.Status())
+	require.Equal(t, snap2.SnapshotID, entryB.SnapshotID())
+	require.Equal(t, snap2.SequenceNumber, entryB.DataSequenceNumber())
+}
+
+// TestMergeDisabledKeepsDeleteManifestsSeparate checks that when merging is
+// turned off, merge append and overwrite never merge delete manifests.
+func TestMergeDisabledKeepsDeleteManifestsSeparate(t *testing.T) {
+	spec := iceberg.NewPartitionSpec()
+	txn, wfs := createTestTransactionWithMemIO(t, spec)
+	txn.meta.props[ManifestMergeEnabledKey] = "false"
+	txn.meta.props[ManifestMinMergeCountKey] = "2"
+
+	deleteA := newTestPosDeleteFileForSpec(t, spec,
+		"mem://default/table-location/delete/a.parquet", nil, "mem://default/table-location/data/a.parquet")
+	deleteB := newTestPosDeleteFileForSpec(t, spec,
+		"mem://default/table-location/delete/b.parquet", nil, "mem://default/table-location/data/b.parquet")
+	deleteC := newTestPosDeleteFileForSpec(t, spec,
+		"mem://default/table-location/delete/c.parquet", nil, "mem://default/table-location/data/c.parquet")
+
+	commit := func(sp *snapshotProducer) []iceberg.ManifestFile {
+		updates, reqs, err := sp.commit(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, txn.apply(updates, reqs))
+		meta, err := txn.meta.Build()
+		require.NoError(t, err)
+		manifests, err := meta.CurrentSnapshot().Manifests(t.Context(), wfs)
+		require.NoError(t, err)
+
+		return manifests
+	}
+
+	sp1 := newMergeAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp1.appendDeleteFile(deleteA)
+	require.Len(t, commit(sp1), 1)
+
+	sp2 := newMergeAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp2.appendDeleteFile(deleteB)
+	require.Len(t, commit(sp2), 2)
+
+	sp3 := newMergeAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp3.appendDeleteFile(deleteC)
+	require.Len(t, commit(sp3), 3, "merging is off, so merge append must not merge")
+
+	sp4 := newOverwriteFilesProducer(OpOverwrite, txn, wfs, nil, nil)
+	sp4.removeDeleteFile(deleteA)
+	require.Len(t, commit(sp4), 3, "merging is off, so overwrite must not merge")
+}
+
+// TestMergeAppendMergesDeleteManifestsPerSpec checks that delete manifests
+// merge only with manifests of the same partition spec, never across specs.
+func TestMergeAppendMergesDeleteManifestsPerSpec(t *testing.T) {
+	// spec 0: the table's first spec, with no partitions.
+	oldSpec := iceberg.NewPartitionSpec()
+	txn, wfs := createTestTransactionWithMemIO(t, oldSpec)
+	txn.meta.props[ManifestMergeEnabledKey] = "true"
+	txn.meta.props[ManifestMinMergeCountKey] = "2"
+
+	// spec 1: a partitioned spec
+	newSpec := partitionedSpec()
+	require.NoError(t, txn.meta.AddPartitionSpec(&newSpec, false))
+	require.NoError(t, txn.meta.SetDefaultSpecID(-1)) // -1 = last added
+	currentSpec, err := txn.meta.CurrentSpec()
+	require.NoError(t, err)
+
+	deleteA := newTestPosDeleteFileForSpec(t, oldSpec, "mem://default/table-location/delete/a.parquet", nil, "mem://default/table-location/data/a.parquet")
+	deleteB := newTestPosDeleteFileForSpec(t, *currentSpec,
+		"mem://default/table-location/delete/b.parquet", map[int]any{1000: int32(1)}, "mem://default/table-location/data/b.parquet")
+	deleteC := newTestPosDeleteFileForSpec(t, oldSpec,
+		"mem://default/table-location/delete/c.parquet", nil, "mem://default/table-location/data/c.parquet")
+	deleteD := newTestPosDeleteFileForSpec(t, *currentSpec,
+		"mem://default/table-location/delete/d.parquet", map[int]any{1000: int32(1)}, "mem://default/table-location/data/d.parquet")
+
+	commit := func(sp *snapshotProducer) []iceberg.ManifestFile {
+		updates, reqs, err := sp.commit(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, txn.apply(updates, reqs))
+		meta, err := txn.meta.Build()
+		require.NoError(t, err)
+		manifests, err := meta.CurrentSnapshot().Manifests(t.Context(), wfs)
+		require.NoError(t, err)
+
+		return manifests
+	}
+
+	sp1 := newFastAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp1.appendDeleteFile(deleteA)
+	sp1.appendDeleteFile(deleteB)
+	require.Len(t, commit(sp1), 2)
+
+	sp2 := newMergeAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp2.appendDeleteFile(deleteC)
+	sp2.appendDeleteFile(deleteD)
+	manifests := commit(sp2)
+	require.Len(t, manifests, 2, "each spec merges on its own, so there must be 1 manifest per spec")
+
+	filesBySpec := map[int32][]string{}
+	for _, m := range manifests {
+		require.Equal(t, iceberg.ManifestContentDeletes, m.ManifestContent())
+		for entry, err := range m.Entries(t.Context(), wfs, false) {
+			require.NoError(t, err)
+			require.Equal(t, m.PartitionSpecID(), entry.DataFile().SpecID(), "a manifest must only hold files of its own spec")
+			filesBySpec[m.PartitionSpecID()] = append(filesBySpec[m.PartitionSpecID()], entry.DataFile().FilePath())
+		}
+	}
+
+	require.ElementsMatch(t, []string{deleteA.FilePath(), deleteC.FilePath()}, filesBySpec[0])
+	require.ElementsMatch(t, []string{deleteB.FilePath(), deleteD.FilePath()}, filesBySpec[1])
+}
+
+// TestMergeFailureOnDeleteManifestsCleansUp checks that when merging the
+// delete manifests fails, the commit returns the error and deletes the merged
+// data manifest it already wrote.
+func TestMergeFailureOnDeleteManifestsCleansUp(t *testing.T) {
+	spec := iceberg.NewPartitionSpec()
+	// An in-memory file system. mem.files holds every file written to it.
+	mem := newMemIO(math.MaxInt, nil)
+	txn := createTestTransaction(t, mem, spec)
+	txn.meta.props[ManifestMergeEnabledKey] = "true"
+	txn.meta.props[ManifestMinMergeCountKey] = "2"
+
+	dataA := newTestDataFile(t, spec, "table-location/data/a.parquet", nil)
+	dataB := newTestDataFile(t, spec, "table-location/data/b.parquet", nil)
+	deleteX1 := newTestPosDeleteFileForSpec(t, spec, "table-location/delete/x1.parquet", nil, dataA.FilePath())
+	deleteX2 := newTestPosDeleteFileForSpec(t, spec, "table-location/delete/x2.parquet", nil, dataB.FilePath())
+
+	// commit runs one commit, saves it into the transaction, and returns
+	// the manifests of the new snapshot.
+	commit := func(sp *snapshotProducer) []iceberg.ManifestFile {
+		updates, reqs, err := sp.commit(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, txn.apply(updates, reqs))
+		meta, err := txn.meta.Build()
+		require.NoError(t, err)
+		manifests, err := meta.CurrentSnapshot().Manifests(t.Context(), mem)
+		require.NoError(t, err)
+
+		return manifests
+	}
+
+	// snap1: add data file A and delete file X1. Result: D1, M1.
+	sp1 := newFastAppendFilesProducer(OpAppend, txn, mem, nil, nil)
+	sp1.appendDataFile(dataA)
+	sp1.appendDeleteFile(deleteX1)
+	require.Len(t, commit(sp1), 2)
+
+	// snap2: add data file B and delete file X2. Result: D1, D2, M1, M2.
+	sp2 := newFastAppendFilesProducer(OpAppend, txn, mem, nil, nil)
+	sp2.appendDataFile(dataB)
+	sp2.appendDeleteFile(deleteX2)
+	manifests := commit(sp2)
+	require.Len(t, manifests, 4)
+
+	// Remove M1 and M2's files so the delete merge fails.
+	for _, m := range manifests {
+		if m.ManifestContent() == iceberg.ManifestContentDeletes {
+			require.NoError(t, mem.Remove(t.Context(), m.FilePath()))
+		}
+	}
+
+	filesBefore := len(mem.files)
+
+	sp3 := newMergeAppendFilesProducer(OpAppend, txn, mem, nil, nil)
+	_, _, err := sp3.commit(context.Background())
+
+	require.Error(t, err)
+	require.Equal(t, filesBefore, len(mem.files))
 }
 
 func TestOverwriteFilesExistingManifestsClosesWriterOnError(t *testing.T) {
