@@ -1180,8 +1180,9 @@ func TestMergeAppendMergesDeleteManifestsPerSpec(t *testing.T) {
 }
 
 // TestMergeFailureOnDeleteManifestsCleansUp checks that when merging the
-// delete manifests fails, the commit returns the error and deletes the merged
-// data manifest it already wrote.
+// delete manifests fails, the commit returns the error and deletes every
+// manifest it wrote: the manifest for its added file, the merged data
+// manifest, and the partly written merged delete manifest.
 func TestMergeFailureOnDeleteManifestsCleansUp(t *testing.T) {
 	spec := iceberg.NewPartitionSpec()
 	// An in-memory file system. mem.files holds every file written to it.
@@ -1192,6 +1193,7 @@ func TestMergeFailureOnDeleteManifestsCleansUp(t *testing.T) {
 
 	dataA := newTestDataFile(t, spec, "table-location/data/a.parquet", nil)
 	dataB := newTestDataFile(t, spec, "table-location/data/b.parquet", nil)
+	dataC := newTestDataFile(t, spec, "table-location/data/c.parquet", nil)
 	deleteX1 := newTestPosDeleteFileForSpec(t, spec, "table-location/delete/x1.parquet", nil, dataA.FilePath())
 	deleteX2 := newTestPosDeleteFileForSpec(t, spec, "table-location/delete/x2.parquet", nil, dataB.FilePath())
 
@@ -1213,16 +1215,17 @@ func TestMergeFailureOnDeleteManifestsCleansUp(t *testing.T) {
 	sp1 := newFastAppendFilesProducer(OpAppend, txn, mem, nil, nil)
 	sp1.appendDataFile(dataA)
 	sp1.appendDeleteFile(deleteX1)
-	require.Len(t, commit(sp1), 2)
+	manifests := commit(sp1)
+	require.Len(t, manifests, 2)
 
 	// snap2: add data file B and delete file X2. Result: D1, D2, M1, M2.
 	sp2 := newFastAppendFilesProducer(OpAppend, txn, mem, nil, nil)
 	sp2.appendDataFile(dataB)
 	sp2.appendDeleteFile(deleteX2)
-	manifests := commit(sp2)
-	require.Len(t, manifests, 4)
+	require.Len(t, commit(sp2), 4)
 
-	// Remove M1 and M2's files so the delete merge fails.
+	// Remove M1's file. The delete merge reads M2 first, starts writing the
+	// merged delete manifest, then fails on M1.
 	for _, m := range manifests {
 		if m.ManifestContent() == iceberg.ManifestContentDeletes {
 			require.NoError(t, mem.Remove(t.Context(), m.FilePath()))
@@ -1231,11 +1234,18 @@ func TestMergeFailureOnDeleteManifestsCleansUp(t *testing.T) {
 
 	filesBefore := len(mem.files)
 
+	// snap3: a merge append that adds data file C. It writes a manifest for
+	// C, merges the data manifests, then the delete merge fails.
 	sp3 := newMergeAppendFilesProducer(OpAppend, txn, mem, nil, nil)
+	sp3.appendDataFile(dataC)
 	_, _, err := sp3.commit(context.Background())
 
 	require.Error(t, err)
 	require.Equal(t, filesBefore, len(mem.files))
+	// MC is the first manifest snap3 wrote.
+	mcPath := "table-location/metadata/" + newManifestFileName(1, sp3.commitUuid)
+	_, err = mem.Open(t.Context(), mcPath)
+	require.ErrorIs(t, err, fs.ErrNotExist)
 }
 
 func TestOverwriteFilesExistingManifestsClosesWriterOnError(t *testing.T) {

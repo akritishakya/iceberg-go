@@ -611,6 +611,14 @@ func (m *manifestMergeManager) createManifest(specID int, bin []iceberg.Manifest
 		if fileCloser != nil {
 			internal.CheckedClose(fileCloser, &err)
 		}
+		// The merge failed: delete the partly written manifest.
+		if err != nil && path != "" {
+			removeCtx := context.WithoutCancel(m.operationContext())
+			removeErr := m.snap.io.Remove(removeCtx, path)
+			if removeErr != nil {
+				log.Printf("Warning: failed to delete partly written manifest %s: %v", path, removeErr)
+			}
+		}
 	}()
 
 	ensureWriter := func() error {
@@ -1097,7 +1105,7 @@ func (sp *snapshotProducer) buildManifests(ctx context.Context, parent *Snapshot
 	all, err = sp.processManifests(ctx, slices.Concat(addedContent, dependent))
 	if err != nil {
 		// The commit is failing: delete every temporary manifest this commit wrote.
-		sp.removeConsumedManifests(ctx, dependent, nil)
+		sp.removeConsumedManifests(ctx, slices.Concat(addedContent, dependent), nil)
 
 		return nil, nil, err
 	}
@@ -1187,11 +1195,14 @@ func (sp *snapshotProducer) deleteManifestProducer(ctx context.Context, output *
 	}
 }
 
-// assembleManifests recomputes the parent-dependent manifests against parent and
-// combines them with the already-written added-content manifests, then applies
-// producer-specific post-processing (manifest merging for merge-append, a no-op
-// otherwise). Used on OCC retries, where addedContent was written at attempt 0
-// and is reused verbatim.
+// assembleManifests is used when a commit is retried. It rebuilds the
+// manifests that depend on the parent, adds the manifests for the added
+// files (written on the first attempt and reused as they are), and passes
+// them all to processManifests. That merges them for merge append and
+// overwrite, rewrites them for rewrite manifests, and does nothing for fast
+// append. It then deletes the manifests this attempt wrote that are no
+// longer used. The added-file manifests are never deleted here, because
+// retries reuse them.
 func (sp *snapshotProducer) assembleManifests(ctx context.Context, parent *Snapshot, addedContent []iceberg.ManifestFile) ([]iceberg.ManifestFile, error) {
 	if err := sp.validateSpecs(); err != nil {
 		return nil, err
@@ -1204,7 +1215,8 @@ func (sp *snapshotProducer) assembleManifests(ctx context.Context, parent *Snaps
 
 	all, err := sp.processManifests(ctx, slices.Concat(addedContent, dependent))
 	if err != nil {
-		// The retry is failing: delete every temporary manifest this commit wrote.
+		// The retry is failing: delete the parent-dependent manifests this
+		// attempt wrote. addedContent is kept, because retries reuse them.
 		sp.removeConsumedManifests(ctx, dependent, nil)
 
 		return nil, err
