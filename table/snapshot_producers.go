@@ -822,10 +822,14 @@ func (sp *snapshotProducer) mergeDataAndDeleteManifests(
 	// Split the list into data manifests and delete manifests.
 	unmergedDataManifests, unmergedDeleteManifests := []iceberg.ManifestFile{}, []iceberg.ManifestFile{}
 	for _, mf := range manifests {
-		if mf.ManifestContent() == iceberg.ManifestContentData {
+		switch mf.ManifestContent() {
+		case iceberg.ManifestContentData:
 			unmergedDataManifests = append(unmergedDataManifests, mf)
-		} else if mf.ManifestContent() == iceberg.ManifestContentDeletes {
+		case iceberg.ManifestContentDeletes:
 			unmergedDeleteManifests = append(unmergedDeleteManifests, mf)
+		default:
+			return nil, fmt.Errorf("%w: invalid manifest content %d in %s",
+				iceberg.ErrInvalidArgument, mf.ManifestContent(), mf.FilePath())
 		}
 	}
 
