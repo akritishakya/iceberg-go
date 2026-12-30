@@ -1109,12 +1109,12 @@ func (sp *snapshotProducer) buildManifests(ctx context.Context, parent *Snapshot
 	all, err = sp.processManifests(ctx, slices.Concat(addedContent, dependent))
 	if err != nil {
 		// The commit is failing: delete every temporary manifest this commit wrote.
-		sp.removeConsumedManifests(ctx, slices.Concat(addedContent, dependent), nil)
+		sp.removeConsumedManifests(ctx, parent, slices.Concat(addedContent, dependent), nil)
 
 		return nil, nil, err
 	}
 	// Delete temporary manifests the merge absorbed.
-	sp.removeConsumedManifests(ctx, dependent, all)
+	sp.removeConsumedManifests(ctx, parent, dependent, all)
 
 	return all, addedContent, nil
 }
@@ -1220,24 +1220,37 @@ func (sp *snapshotProducer) assembleManifests(ctx context.Context, parent *Snaps
 	all, err := sp.processManifests(ctx, slices.Concat(addedContent, dependent))
 	if err != nil {
 		// The retry is failing: delete the parent-dependent manifests this
-		// attempt wrote. addedContent is kept, because retries reuse them.
-		sp.removeConsumedManifests(ctx, dependent, nil)
+		// attempt wrote. addedContent is kept, because retries reuse it.
+		sp.removeConsumedManifests(ctx, parent, dependent, nil)
 
 		return nil, err
 	}
 	// Delete temporary manifests the merge absorbed.
-	sp.removeConsumedManifests(ctx, dependent, all)
+	sp.removeConsumedManifests(ctx, parent, dependent, all)
 
 	return all, nil
 }
 
-// removeConsumedManifests deletes manifests that this commit wrote but the
-// new snapshot no longer uses, for example a rewritten or tombstone manifest
-// that merge combined into a bigger one. Nothing else deletes these files.
-func (sp *snapshotProducer) removeConsumedManifests(ctx context.Context, dependent, kept []iceberg.ManifestFile) {
+// removeConsumedManifests deletes the manifests in dependent that this commit
+// wrote and that neither kept nor the parent snapshot uses. Checking the parent
+// matters on a retry: if this commit already landed, its manifests are part of
+// the parent and carry the same snapshot ID, so they must not be deleted.
+func (sp *snapshotProducer) removeConsumedManifests(ctx context.Context, parent *Snapshot, dependent, kept []iceberg.ManifestFile) {
 	keptPaths := make(map[string]struct{}, len(kept))
 	for _, m := range kept {
 		keptPaths[m.FilePath()] = struct{}{}
+	}
+
+	if parent != nil {
+		parentManifests, err := parent.Manifests(context.WithoutCancel(ctx), sp.io)
+		if err != nil {
+			log.Printf("Warning: failed to read parent manifests, skipping manifest cleanup: %v", err)
+
+			return
+		}
+		for _, m := range parentManifests {
+			keptPaths[m.FilePath()] = struct{}{}
+		}
 	}
 
 	for _, m := range dependent {

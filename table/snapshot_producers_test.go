@@ -1248,6 +1248,55 @@ func TestMergeFailureOnDeleteManifestsCleansUp(t *testing.T) {
 	require.ErrorIs(t, err, fs.ErrNotExist)
 }
 
+// TestRetryOnLandedSnapshotKeepsItsManifests checks that a retry whose parent
+// is the commit's own landed snapshot does not delete that snapshot's manifests.
+func TestRetryOnLandedSnapshotKeepsItsManifests(t *testing.T) {
+	spec := iceberg.NewPartitionSpec()
+	mem := newMemIO(math.MaxInt, nil)
+	txn := createTestTransaction(t, mem, spec)
+	txn.meta.props[ManifestMergeEnabledKey] = "true"
+	txn.meta.props[ManifestMinMergeCountKey] = "2"
+
+	// Describe two data files, A and B. They are not written to storage.
+	dataA := newTestDataFile(t, spec, "table-location/data/a.parquet", nil)
+	dataB := newTestDataFile(t, spec, "table-location/data/b.parquet", nil)
+
+	// snap1: a fast append that adds data file A.
+	sp1 := newFastAppendFilesProducer(OpAppend, txn, mem, nil, nil)
+	sp1.appendDataFile(dataA)
+	// Build snap1. It writes manifest D1 for A.
+	updates, reqs, err := sp1.commit(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, txn.apply(updates, reqs))
+
+	// snap2: a merge append that adds data file B.
+	sp2 := newMergeAppendFilesProducer(OpAppend, txn, mem, nil, nil)
+	sp2.appendDataFile(dataB)
+	updates, reqs, err = sp2.commit(context.Background())
+	require.NoError(t, err)
+	// Save snap2 in the table, so the commit has landed. The table now uses [m12].
+	require.NoError(t, txn.apply(updates, reqs))
+
+	// Read the table's current state.
+	meta, err := txn.meta.Build()
+	require.NoError(t, err)
+	landed := meta.CurrentSnapshot()
+	landedManifests, err := landed.Manifests(t.Context(), mem)
+	require.NoError(t, err)
+
+	// Retry snap2 with snap2 as the parent, as if it landed but the catalog
+	// reported a conflict. m12 now has the retry's own snapshot ID.
+	_, addedContent, err := sp2.buildManifests(t.Context(), landed)
+	require.NoError(t, err)
+	_, err = sp2.assembleManifests(t.Context(), landed, addedContent)
+	require.NoError(t, err)
+
+	// Every manifest snap2 uses is still in storage.
+	for _, m := range landedManifests {
+		require.Contains(t, mem.files, m.FilePath())
+	}
+}
+
 func TestOverwriteFilesExistingManifestsClosesWriterOnError(t *testing.T) {
 	spec := partitionedSpec()
 	schema := simpleSchema()
