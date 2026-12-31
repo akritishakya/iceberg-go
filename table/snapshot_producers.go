@@ -766,6 +766,21 @@ func (m *manifestMergeManager) mergeManifests(manifests []iceberg.ManifestFile) 
 
 	merged := make([]iceberg.ManifestFile, 0, len(groups))
 	for _, specID := range slices.Backward(slices.Sorted(maps.Keys(groups))) {
+		spec, err := m.snap.spec(specID)
+		if err != nil {
+			// Drop what earlier groups merged.
+			m.removeOrphans(manifests, merged)
+
+			return nil, err
+		}
+		// The current schema lacks a source column of this spec, so it cannot
+		// describe these partition values. Keep the manifests as they are.
+		if !hasSourceColumns(spec, m.snap.txn.meta.CurrentSchema()) {
+			merged = append(merged, groups[specID]...)
+
+			continue
+		}
+
 		groupMerged, err := m.mergeGroup(first, specID, groups[specID])
 		if err != nil {
 			// This group cleaned up its own writes; drop earlier groups' too.
@@ -1231,10 +1246,10 @@ func (sp *snapshotProducer) assembleManifests(ctx context.Context, parent *Snaps
 	return all, nil
 }
 
-// removeConsumedManifests deletes the manifests in dependent that this commit
-// wrote and that neither kept nor the parent snapshot uses. Checking the parent
-// matters on a retry: if this commit already landed, its manifests are part of
-// the parent and carry the same snapshot ID, so they must not be deleted.
+// removeConsumedManifests deletes the manifests in dependent that this attempt
+// wrote and that kept does not use. Manifests from the parent already have a
+// sequence number, so they are skipped, even when a retry builds on this
+// commit's own landed snapshot.
 func (sp *snapshotProducer) removeConsumedManifests(ctx context.Context, parent *Snapshot, dependent, kept []iceberg.ManifestFile) {
 	keptPaths := make(map[string]struct{}, len(kept))
 	for _, m := range kept {
@@ -1254,7 +1269,8 @@ func (sp *snapshotProducer) removeConsumedManifests(ctx context.Context, parent 
 	}
 
 	for _, m := range dependent {
-		if m.SnapshotID() != sp.snapshotID {
+		// Skip manifests from other commits or from the parent (they already have a sequence number).
+		if m.SnapshotID() != sp.snapshotID || m.SequenceNumber() != -1 {
 			continue
 		}
 		if _, ok := keptPaths[m.FilePath()]; ok {
@@ -2109,4 +2125,15 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 	}
 
 	return updates, []Requirement{AssertRefSnapshotID(branch, baseHeadID)}, nil
+}
+
+// hasSourceColumns reports whether schema has every source column of spec.
+func hasSourceColumns(spec iceberg.PartitionSpec, schema *iceberg.Schema) bool {
+	for _, field := range spec.Fields() {
+		if _, ok := schema.FindTypeByID(field.FirstSourceID()); !ok {
+			return false
+		}
+	}
+
+	return true
 }

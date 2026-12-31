@@ -1182,7 +1182,9 @@ func TestMergeAppendMergesDeleteManifestsPerSpec(t *testing.T) {
 // TestMergeFailureOnDeleteManifestsCleansUp checks that when merging the
 // delete manifests fails, the commit returns the error and deletes every
 // manifest it wrote: the manifest for its added file, the merged data
-// manifest, and the partly written merged delete manifest.
+// manifest, and the partly written merged delete manifest. It also checks
+// that a failing retry deletes only its own files, keeps the added file's
+// manifest, and that the next attempt works.
 func TestMergeFailureOnDeleteManifestsCleansUp(t *testing.T) {
 	spec := iceberg.NewPartitionSpec()
 	// An in-memory file system. mem.files holds every file written to it.
@@ -1226,8 +1228,12 @@ func TestMergeFailureOnDeleteManifestsCleansUp(t *testing.T) {
 
 	// Remove M1's file. The delete merge reads M2 first, starts writing the
 	// merged delete manifest, then fails on M1.
+	var m1Path string
+	var m1Bytes []byte
 	for _, m := range manifests {
 		if m.ManifestContent() == iceberg.ManifestContentDeletes {
+			m1Path = m.FilePath()
+			m1Bytes = mem.files[m1Path]
 			require.NoError(t, mem.Remove(t.Context(), m.FilePath()))
 		}
 	}
@@ -1246,6 +1252,32 @@ func TestMergeFailureOnDeleteManifestsCleansUp(t *testing.T) {
 	mcPath := "table-location/metadata/" + newManifestFileName(1, sp3.commitUuid)
 	_, err = mem.Open(t.Context(), mcPath)
 	require.ErrorIs(t, err, fs.ErrNotExist)
+
+	// snap4: the first attempt succeeds, the first retry fails, the second retry succeeds.
+	mem.files[m1Path] = m1Bytes
+	meta, err := txn.meta.Build()
+	require.NoError(t, err)
+	parent := meta.CurrentSnapshot()
+
+	// First attempt: add data file D. This writes MD (addedContent), which the retries reuse.
+	sp4 := newMergeAppendFilesProducer(OpAppend, txn, mem, nil, nil)
+	sp4.appendDataFile(newTestDataFile(t, spec, "table-location/data/d.parquet", nil))
+	_, addedContent, err := sp4.buildManifests(t.Context(), parent)
+	require.NoError(t, err)
+
+	// First retry: remove M1 again so that the delete merge fails.
+	require.NoError(t, mem.Remove(t.Context(), m1Path))
+	filesBefore = len(mem.files)
+	_, err = sp4.assembleManifests(t.Context(), parent, addedContent)
+	require.Error(t, err)
+	// The failed retry deletes the files it wrote but keeps MD.
+	require.Equal(t, filesBefore, len(mem.files))
+	require.Contains(t, mem.files, addedContent[0].FilePath())
+
+	// Second retry: restore M1. The retry reuses MD and succeeds.
+	mem.files[m1Path] = m1Bytes
+	_, err = sp4.assembleManifests(t.Context(), parent, addedContent)
+	require.NoError(t, err)
 }
 
 // TestRetryOnLandedSnapshotKeepsItsManifests checks that a retry whose parent

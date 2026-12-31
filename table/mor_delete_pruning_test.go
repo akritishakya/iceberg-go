@@ -1059,3 +1059,86 @@ func TestManifestMergeAfterUpgradeToV3(t *testing.T) {
 	require.Empty(t, tasks[0].DeleteFiles)
 	require.Len(t, tasks[0].DeletionVectorFiles, 1)
 }
+
+// TestManifestMergeAfterDroppingPartitionColumn checks that merging delete
+// manifests after the partition column is dropped keeps their partition
+// values, so deleted rows do not come back.
+func TestManifestMergeAfterDroppingPartitionColumn(t *testing.T) {
+	ctx := t.Context()
+
+	// Create the table.
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "category", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{2}, FieldID: 1000, Name: "category", Transform: iceberg.IdentityTransform{},
+	})
+	tbl := newChangelogTable(t, 2, schema, &spec)
+
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.SetProperties(iceberg.Properties{table.ManifestMinMergeCountKey: "2"}))
+	tbl, err := txn.Commit(ctx)
+	require.NoError(t, err)
+
+	// Columns of the rows we build in memory (Arrow) before writing them.
+	fields := []arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "category", Type: arrow.BinaryTypes.String, Nullable: true},
+	}
+	rows, err := array.TableFromJSON(memory.DefaultAllocator, arrow.NewSchema(fields, nil), []string{
+		`[{"id": 1, "category": "a"}, {"id": 2, "category": "a"}, {"id": 3, "category": "a"}]`,
+	})
+	require.NoError(t, err)
+	defer rows.Release()
+	tbl, err = tbl.Append(ctx, array.NewTableReader(rows, -1), nil)
+	require.NoError(t, err)
+
+	eqSchema, err := table.SchemaToArrowSchema(
+		iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}),
+		nil, true, false)
+	require.NoError(t, err)
+	for _, id := range []string{"2", "3"} {
+		path := tbl.Location() + "/data/eq-del-" + id + ".parquet"
+		writeParquetFile(t, path, eqSchema, `[{"id": `+id+`}]`)
+		builder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentEqDeletes,
+			path, iceberg.ParquetFile, map[int]any{1000: "a"}, nil, nil, 1, 128)
+		require.NoError(t, err)
+		builder.EqualityFieldIDs([]int{1})
+
+		txn = tbl.NewTransaction()
+		rd := txn.NewRowDelta(nil)
+		rd.AddDeletes(builder.Build())
+		require.NoError(t, rd.Commit(ctx))
+		tbl, err = txn.Commit(ctx)
+		require.NoError(t, err)
+	}
+
+	require.Equal(t, []int64{1}, idsInTable(t, tbl))
+
+	// Remove the partition field first. Iceberg won't drop a column the current spec uses.
+	txn = tbl.NewTransaction()
+	require.NoError(t, txn.UpdateSpec(true).RemoveField("category").Commit())
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	// Drop the category column. This is what causes the bug: the merge can't find its type any more.
+	txn = tbl.NewTransaction()
+	require.NoError(t, txn.UpdateSchema(true, true).DeleteColumn([]string{"category"}).Commit())
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	// Build row 4 with only the "id" column (fields[:1]), since category is gone.
+	newRows, err := array.TableFromJSON(memory.DefaultAllocator, arrow.NewSchema(fields[:1], nil), []string{
+		`[{"id": 4}]`,
+	})
+	require.NoError(t, err)
+	defer newRows.Release()
+
+	// Append uses merge append, so the 2 delete manifests are merged into 1.
+	tbl, err = tbl.Append(ctx, array.NewTableReader(newRows, -1), nil)
+	require.NoError(t, err)
+
+	// Rows 2 and 3 must stay deleted. Without the fix this returns [1, 2, 3, 4].
+	require.Equal(t, []int64{1, 4}, idsInTable(t, tbl))
+}
