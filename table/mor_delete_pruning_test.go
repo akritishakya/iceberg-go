@@ -1060,9 +1060,9 @@ func TestManifestMergeAfterUpgradeToV3(t *testing.T) {
 	require.Len(t, tasks[0].DeletionVectorFiles, 1)
 }
 
-// TestManifestMergeAfterDroppingPartitionColumn checks that merging delete
-// manifests after the partition column is dropped keeps their partition
-// values, so deleted rows do not come back.
+// TestManifestMergeAfterDroppingPartitionColumn checks that after a partition
+// column is dropped, merging does not rewrite that spec's delete manifests,
+// so deleted rows do not come back.
 func TestManifestMergeAfterDroppingPartitionColumn(t *testing.T) {
 	ctx := t.Context()
 
@@ -1077,7 +1077,10 @@ func TestManifestMergeAfterDroppingPartitionColumn(t *testing.T) {
 	tbl := newChangelogTable(t, 2, schema, &spec)
 
 	txn := tbl.NewTransaction()
-	require.NoError(t, txn.SetProperties(iceberg.Properties{table.ManifestMinMergeCountKey: "2"}))
+	require.NoError(t, txn.SetProperties(iceberg.Properties{
+		table.ManifestMergeEnabledKey:  "true",
+		table.ManifestMinMergeCountKey: "2",
+	}))
 	tbl, err := txn.Commit(ctx)
 	require.NoError(t, err)
 
@@ -1135,7 +1138,7 @@ func TestManifestMergeAfterDroppingPartitionColumn(t *testing.T) {
 	require.NoError(t, err)
 	defer newRows.Release()
 
-	// Append uses merge append, so the 2 delete manifests are merged into 1.
+	// Append uses merge append. The 2 delete manifests are not merged, because their partition column is gone.
 	tbl, err = tbl.Append(ctx, array.NewTableReader(newRows, -1), nil)
 	require.NoError(t, err)
 
