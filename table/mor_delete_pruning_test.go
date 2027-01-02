@@ -931,3 +931,217 @@ func TestV3MergeOnReadUpgradePreservesPartitionedPositionDeletes(t *testing.T) {
 			"the data file must still use the historical spec after evolution")
 	}
 }
+
+// TestManifestMergeDoesNotChangeQueryResults checks that merging delete
+// manifests does not change which rows a query returns, for v2 position
+// deletes and v3 deletion vectors.
+func TestManifestMergeDoesNotChangeQueryResults(t *testing.T) {
+	for _, version := range []int{2, 3} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			ctx := context.Background()
+
+			// countDeleteManifests returns how many delete manifests the
+			// table's latest snapshot has.
+			countDeleteManifests := func(tbl *table.Table) int {
+				fs, err := tbl.FS(ctx)
+				require.NoError(t, err)
+				manifests, err := tbl.CurrentSnapshot().Manifests(ctx, fs)
+				require.NoError(t, err)
+				count := 0
+				for _, m := range manifests {
+					if m.ManifestContent() == iceberg.ManifestContentDeletes {
+						count++
+					}
+				}
+
+				return count
+			}
+
+			// Table 1: merging off
+			tblOff := newChangelogMORTable(t, version)
+			txn := tblOff.NewTransaction()
+			require.NoError(t, txn.SetProperties(iceberg.Properties{
+				table.ManifestMergeEnabledKey:  "false",
+				table.ManifestMinMergeCountKey: "2",
+			}))
+			tblOff, err := txn.Commit(ctx)
+			require.NoError(t, err)
+
+			// Table 2: merging on, merge when 2 manifests exist.
+			tblOn := newChangelogMORTable(t, version)
+			txn = tblOn.NewTransaction()
+			require.NoError(t, txn.SetProperties(iceberg.Properties{
+				table.ManifestMergeEnabledKey:  "true",
+				table.ManifestMinMergeCountKey: "2",
+			}))
+			tblOn, err = txn.Commit(ctx)
+			require.NoError(t, err)
+
+			// snap1: add rows 1 "a", 2 "b", 3 "c".
+			tblOff = appendChangelogRows(t, ctx, tblOff)
+			tblOn = appendChangelogRows(t, ctx, tblOn)
+
+			// snap2: delete row id=2 (delete file X1).
+			tblOff = deleteChangelogID(t, ctx, tblOff, 2)
+			tblOn = deleteChangelogID(t, ctx, tblOn, 2)
+
+			// snap3: delete row id=3 (delete file X2).
+			tblOff = deleteChangelogID(t, ctx, tblOff, 3)
+			tblOn = deleteChangelogID(t, ctx, tblOn, 3)
+
+			require.Equal(t, 2, countDeleteManifests(tblOff))
+			require.Equal(t, 1, countDeleteManifests(tblOn))
+
+			require.Equal(t, []int64{1}, idsInTable(t, tblOff))
+			require.Equal(t, []int64{1}, idsInTable(t, tblOn))
+		})
+	}
+}
+
+// TestManifestMergeAfterUpgradeToV3 checks that after a v2 table is upgraded
+// to v3, an old v2 position delete and a new v3 deletion vector are merged
+// into one delete manifest, and the query still returns the right rows.
+func TestManifestMergeAfterUpgradeToV3(t *testing.T) {
+	ctx := context.Background()
+
+	// countDeleteManifests returns how many delete manifests the
+	// table's latest snapshot has.
+	countDeleteManifests := func(tbl *table.Table) int {
+		fs, err := tbl.FS(ctx)
+		require.NoError(t, err)
+		manifests, err := tbl.CurrentSnapshot().Manifests(ctx, fs)
+		require.NoError(t, err)
+		count := 0
+		for _, m := range manifests {
+			if m.ManifestContent() == iceberg.ManifestContentDeletes {
+				count++
+			}
+		}
+
+		return count
+	}
+
+	// A v2 table with merging on; merge when 2 manifests exist.
+	tbl := newChangelogMORTable(t, 2)
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.SetProperties(iceberg.Properties{
+		table.ManifestMergeEnabledKey:  "true",
+		table.ManifestMinMergeCountKey: "2",
+	}))
+	tbl, err := txn.Commit(ctx)
+	require.NoError(t, err)
+
+	// snap1: add rows 1 "a", 2 "b", 3 "c".
+	tbl = appendChangelogRows(t, ctx, tbl)
+	require.Equal(t, []int64{1, 2, 3}, idsInTable(t, tbl))
+
+	// snap2: delete row id=2. The table is v2, so this writes a position
+	// delete file P (delete manifest M1).
+	tbl = deleteChangelogID(t, ctx, tbl, 2)
+	require.Equal(t, []int64{1, 3}, idsInTable(t, tbl))
+	require.Equal(t, 1, countDeleteManifests(tbl))
+
+	txn = tbl.NewTransaction()
+	require.NoError(t, txn.UpgradeFormatVersion(3))
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	tbl = deleteChangelogID(t, ctx, tbl, 3)
+
+	require.Equal(t, 1, countDeleteManifests(tbl))
+	require.Equal(t, []int64{1}, idsInTable(t, tbl))
+
+	// Plan the query: one task for the one data file.
+	tasks, err := tbl.Scan().PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+
+	require.Empty(t, tasks[0].DeleteFiles)
+	require.Len(t, tasks[0].DeletionVectorFiles, 1)
+}
+
+// TestManifestMergeAfterDroppingPartitionColumn checks that after a partition
+// column is dropped, merging does not rewrite that spec's delete manifests,
+// so deleted rows do not come back.
+func TestManifestMergeAfterDroppingPartitionColumn(t *testing.T) {
+	ctx := t.Context()
+
+	// Create the table.
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "category", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{2}, FieldID: 1000, Name: "category", Transform: iceberg.IdentityTransform{},
+	})
+	tbl := newChangelogTable(t, 2, schema, &spec)
+
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.SetProperties(iceberg.Properties{
+		table.ManifestMergeEnabledKey:  "true",
+		table.ManifestMinMergeCountKey: "2",
+	}))
+	tbl, err := txn.Commit(ctx)
+	require.NoError(t, err)
+
+	// Columns of the rows we build in memory (Arrow) before writing them.
+	fields := []arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "category", Type: arrow.BinaryTypes.String, Nullable: true},
+	}
+	rows, err := array.TableFromJSON(memory.DefaultAllocator, arrow.NewSchema(fields, nil), []string{
+		`[{"id": 1, "category": "a"}, {"id": 2, "category": "a"}, {"id": 3, "category": "a"}]`,
+	})
+	require.NoError(t, err)
+	defer rows.Release()
+	tbl, err = tbl.Append(ctx, array.NewTableReader(rows, -1), nil)
+	require.NoError(t, err)
+
+	eqSchema, err := table.SchemaToArrowSchema(
+		iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}),
+		nil, true, false)
+	require.NoError(t, err)
+	for _, id := range []string{"2", "3"} {
+		path := tbl.Location() + "/data/eq-del-" + id + ".parquet"
+		writeParquetFile(t, path, eqSchema, `[{"id": `+id+`}]`)
+		builder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentEqDeletes,
+			path, iceberg.ParquetFile, map[int]any{1000: "a"}, nil, nil, 1, 128)
+		require.NoError(t, err)
+		builder.EqualityFieldIDs([]int{1})
+
+		txn = tbl.NewTransaction()
+		rd := txn.NewRowDelta(nil)
+		rd.AddDeletes(builder.Build())
+		require.NoError(t, rd.Commit(ctx))
+		tbl, err = txn.Commit(ctx)
+		require.NoError(t, err)
+	}
+
+	require.Equal(t, []int64{1}, idsInTable(t, tbl))
+
+	// Remove the partition field first. Iceberg won't drop a column the current spec uses.
+	txn = tbl.NewTransaction()
+	require.NoError(t, txn.UpdateSpec(true).RemoveField("category").Commit())
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	// Drop the category column. This is what causes the bug: the merge can't find its type any more.
+	txn = tbl.NewTransaction()
+	require.NoError(t, txn.UpdateSchema(true, true).DeleteColumn([]string{"category"}).Commit())
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	// Build row 4 with only the "id" column (fields[:1]), since category is gone.
+	newRows, err := array.TableFromJSON(memory.DefaultAllocator, arrow.NewSchema(fields[:1], nil), []string{
+		`[{"id": 4}]`,
+	})
+	require.NoError(t, err)
+	defer newRows.Release()
+
+	// Append uses merge append. The 2 delete manifests are not merged, because their partition column is gone.
+	tbl, err = tbl.Append(ctx, array.NewTableReader(newRows, -1), nil)
+	require.NoError(t, err)
+
+	// Rows 2 and 3 must stay deleted. Without the fix this returns [1, 2, 3, 4].
+	require.Equal(t, []int64{1, 4}, idsInTable(t, tbl))
+}
